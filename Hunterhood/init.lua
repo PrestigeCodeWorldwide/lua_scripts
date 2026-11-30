@@ -44,7 +44,7 @@ local lastNonGuildCount = 0 -- Track previous count to detect changes
 local panicTriggered = false -- Track if panic has been triggered this session
 local panicCoroutine = nil -- Coroutine for panic invisibility logic
 
-BL.info('HunterHood v2.40 loaded')
+BL.info('HunterHood v2.41 loaded')
 -- Play startup sound
 --helpers.playSound("hood.wav")
 -- Reset pull radius on script startup
@@ -1871,7 +1871,7 @@ local function renderHoodTab()
         ImGui.PopStyleVar()
         ImGui.PopStyleColor(4)
         if ImGui.IsItemHovered() then
-            ImGui.SetTooltip("Add a named NPC to this list")
+            ImGui.SetTooltip("Add a custom NPC to this list")
         end
 
         -- Gold circle toggle: hollow = show all, filled = show only checked mobs
@@ -1922,6 +1922,8 @@ local function renderHoodTab()
 
             local addClicked = ImGui.Button("Add##add_named_npc_confirm")
             ImGui.SameLine()
+            local addTargetClicked = ImGui.Button("Add Target##add_named_npc_target")
+            ImGui.SameLine()
             if ImGui.Button("Cancel##add_named_npc_cancel") then
                 ImGui.CloseCurrentPopup()
             end
@@ -1933,6 +1935,19 @@ local function renderHoodTab()
                     ImGui.CloseCurrentPopup()
                 else
                     printf('\arCould not add "%s" - name is empty or already in the list', customNpcInput)
+                end
+            elseif addTargetClicked then
+                local target = mq.TLO.Target
+                if target() and target.ID() > 0 and target.Type() ~= "PC" then
+                    local targetName = target.CleanName() or target.Name()
+                    if targetName and targetName ~= "" and addCustomNamed(hoodAch.zoneID, targetName) then
+                        printf('\ayAdded target \ag%s\ay to the Hood list', targetName)
+                        ImGui.CloseCurrentPopup()
+                    else
+                        printf('\arCould not add target "%s" - name is empty or already in the list', targetName or "unknown")
+                    end
+                else
+                    printf('\arCould not add target - no valid NPC target selected')
                 end
             end
             ImGui.EndPopup()
