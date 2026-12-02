@@ -46,7 +46,7 @@ local lastNonGuildCount = 0 -- Track previous count to detect changes
 local panicTriggered = false -- Track if panic has been triggered this session
 local panicCoroutine = nil -- Coroutine for panic invisibility logic
 
-BL.info('HunterHood v2.43 loaded')
+BL.info('HunterHood v2.44 loaded')
 -- Play startup sound
 --helpers.playSound("hood.wav")
 -- Reset pull radius on script startup
@@ -182,6 +182,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                         printf("\arAdd detected: \ay%s\ar - Engaging", addSpawn.CleanName())
                         -- Only stop navigation if we're actually navigating
                         stopScriptNav()
+                        helpers.breakInvisForAdd()
                         mq.cmdf("/target id %d", addSpawn.ID())
                         currentTarget = addSpawn
                         engagedTarget = addSpawn
@@ -342,6 +343,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                                 if hasAdd and addSpawn and (not engagedTarget or engagedTarget.ID() ~= addSpawn.ID()) then
                                     printf("\arAdd detected: \ay%s\ar - Engaging", addSpawn.CleanName())
                                     stopScriptNav()
+                                    helpers.breakInvisForAdd()
                                     mq.cmdf("/target id %d", addSpawn.ID())
                                     currentTarget = addSpawn
                                     engagedTarget = addSpawn
@@ -412,6 +414,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                                         printf("\arAdd detected during navigation: \ay%s\ar - Engaging",
                                             addSpawn.CleanName())
                                         stopScriptNav()
+                                        helpers.breakInvisForAdd()
                                         mq.cmdf("/target id %d", addSpawn.ID())
                                         mq.cmdf("/nav id %d log=error", addSpawn.ID())
                                         currentTarget = addSpawn

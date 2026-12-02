@@ -1,4 +1,4 @@
--- v1.130
+-- v1.132
 local mq = require 'mq'
 local BL = require("biggerlib")
 
@@ -837,6 +837,33 @@ end
         end
 
         printf("\a#f8bd21=== End Debug Info ===")
+    end
+
+    -- True if you or any non-merc group member is currently invisible
+    function helpers.anyoneInvisible()
+        if mq.TLO.Me.Invis() then return true end
+        local groupSize = mq.TLO.Group.GroupSize() or 0
+        for i = 1, groupSize - 1 do
+            local member = mq.TLO.Group.Member(i)
+            if member() and not member.Mercenary() then
+                local spawn = member.Spawn
+                if spawn() and spawn.Invis() then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    -- Called when an add is detected: drop invis on the whole group, but only
+    -- if someone is actually still invisible.
+    -- @return boolean - True if /makemevisible was sent
+    function helpers.breakInvisForAdd()
+        if not helpers.anyoneInvisible() then return false end
+        printf("\ayAdd detected - dropping invisibility")
+        mq.cmd("/squelch /docommand /dgza /makemevisible")
+        mq.cmd("/squelch /makemevisible")
+        return true
     end
 
     -- Check if group needs invisibility
