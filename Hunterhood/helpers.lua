@@ -1,4 +1,4 @@
--- v1.125
+-- v1.130
 local mq = require 'mq'
 local BL = require("biggerlib")
 
@@ -7,6 +7,7 @@ local function new(myAch)
     local helpers = {}
     helpers.pathCache = {}
     helpers.lastCacheClear = os.clock()
+    helpers.spawnMatchCache = {}
 
     -- Print format function
     function helpers.printf(...)
@@ -32,7 +33,7 @@ local function new(myAch)
     function helpers.checkZDistance(spawnID, maxZDistance, minZDistance, refZ)
         minZDistance = minZDistance or 0 -- Default to 0 for backward compatibility
         refZ = refZ or (mq.TLO.Me.Z() or 0) -- Use provided refZ or current position
-        
+
         local spawn = mq.TLO.Spawn(spawnID)
         if not spawn or not spawn.ID() or spawn.ID() == 0 then
             return false, 0
@@ -40,7 +41,7 @@ local function new(myAch)
 
         local spawnZ = spawn.Z() or 0
         local zDiff = spawnZ - refZ -- Directional difference (positive = above, negative = below)
-        
+
         -- Check if spawn is within Z range
         local inRange = zDiff >= minZDistance and zDiff <= maxZDistance
         return inRange, zDiff
@@ -59,11 +60,11 @@ local function new(myAch)
 
         local spawnX = spawn.X() or 0
         local spawnY = spawn.Y() or 0
-        
+
         -- Calculate 2D distance (X/Y only, like the map circle)
         local xDiff = spawnX - refX
         local yDiff = spawnY - refY
-        
+
         return math.sqrt(xDiff * xDiff + yDiff * yDiff)
     end
 
@@ -82,15 +83,15 @@ local function new(myAch)
         local spawnX = spawn.X() or 0
         local spawnY = spawn.Y() or 0
         local spawnZ = spawn.Z() or 0
-        
+
         -- Use provided refZ or current player Z as fallback
         refZ = refZ or (mq.TLO.Me.Z() or 0)
-        
+
         -- Calculate 3D distance from reference point
         local xDiff = spawnX - refX
         local yDiff = spawnY - refY
         local zDiff = spawnZ - refZ
-        
+
         return math.sqrt(xDiff * xDiff + yDiff * yDiff + zDiff * zDiff)
     end
 
@@ -100,12 +101,12 @@ local function new(myAch)
             -- More aggressive cleanup - remove all possible circles first
             mq.cmd('/squelch /maploc remove hunter_ref')
             mq.cmd('/squelch /maploc remove') -- Remove all maploc markers as fallback
-            
+
             -- Small delay to ensure removal completes
             if not ImGui then
                 mq.delay(100)
             end
-            
+
             -- Create new circle at reference point with red color
             -- Minimize the X by setting smallest size/width and black color to blend with background
             local redR, redG, redB = 220, 20, 60 -- Crimson red
@@ -206,6 +207,97 @@ local function new(myAch)
     return 0
 end
 
+    -- Case-insensitive substring match used only by user-added custom entries.
+    -- Normal achievement entries keep using the exact findSpawn() matching.
+    function helpers.spawnNameMatches(name, pattern)
+        if type(name) ~= 'string' or type(pattern) ~= 'string' then return false end
+        local trimmed = pattern:match('^%s*(.-)%s*$')
+        if trimmed == '' then return false end
+        return name:lower():find(trimmed:lower(), 1, true) ~= nil
+    end
+
+    -- Return every live NPC whose clean name contains `pattern` (case-insensitive).
+    -- Results are cached briefly because navigation asks for them every tick.
+    function helpers.findMatchingSpawns(pattern, zoneID)
+        if type(pattern) ~= 'string' then return {} end
+        local trimmed = pattern:match('^%s*(.-)%s*$')
+        if trimmed == '' then return {} end
+
+        -- Spawn data is only available for the zone we are actually in.
+        -- Returning no matches for a different selected zone is safer than
+        -- showing current-zone NPCs as if they belonged to that zone.
+        local currentZoneID = mq.TLO.Zone.ID()
+        if zoneID and tostring(zoneID) ~= tostring(currentZoneID) then
+            return {}
+        end
+        zoneID = currentZoneID
+        local needle = trimmed:lower()
+        local now = mq.gettime and mq.gettime() or (os.clock() * 1000)
+        local cache = helpers.spawnMatchCache
+        if not cache then
+            cache = {}
+            helpers.spawnMatchCache = cache
+        end
+
+        local key = tostring(zoneID) .. '\1' .. needle
+        local cached = cache[key]
+        if cached and (now - cached.time) < 250 then
+            return cached.spawns
+        end
+
+        local matches = {}
+        local spawns = mq.getFilteredSpawns(function(spawn)
+            if spawn.Type() ~= 'NPC' then
+                return false
+            end
+            local name = spawn.CleanName()
+            if not name or name == '' then return false end
+            return name:lower():find(needle, 1, true) ~= nil
+        end)
+
+        for _, spawn in ipairs(spawns or {}) do
+            if spawn() and spawn.Type() == 'NPC' and not spawn.Dead() then
+                local id = spawn.ID()
+                if id and id > 0 then
+                    table.insert(matches, spawn)
+                end
+            end
+        end
+
+        cache[key] = { time = now, spawns = matches }
+
+        -- Keep the cache from growing without bound.
+        local count = 0
+        for k, entry in pairs(cache) do
+            count = count + 1
+            if (now - entry.time) > 4000 then
+                cache[k] = nil
+            end
+        end
+        if count > 256 then
+            helpers.spawnMatchCache = {}
+        end
+
+        return matches
+    end
+
+    -- Nearest live NPC matching a custom substring pattern.
+    -- @return spawn|nil, distance|number
+    function helpers.findNearestMatchingSpawn(pattern, zoneID)
+        local matches = helpers.findMatchingSpawns(pattern, zoneID)
+        local nearestSpawn, nearestDistance = nil, math.huge
+        for _, spawn in ipairs(matches) do
+            if spawn() and not spawn.Dead() then
+                local distance = spawn.Distance3D() or math.huge
+                if distance < nearestDistance then
+                    nearestDistance = distance
+                    nearestSpawn = spawn
+                end
+            end
+        end
+        return nearestSpawn, nearestDistance
+    end
+
     -- Target named mob or nearest PH (for right-click functionality)
     -- @param mobName string - Name of named mob to target
     -- @param zoneID number - Zone ID to search in (current zone if nil)
@@ -213,10 +305,10 @@ end
     -- @return boolean - True if successfully targeted something, false otherwise
     function helpers.targetMobOrPH(mobName, zoneID, nameMap)
         if not mobName then return false end
-        
+
         zoneID = zoneID or mq.TLO.Zone.ID()
         local spawnID = helpers.findSpawn(mobName, nameMap)
-        
+
         if spawnID > 0 then
             -- Named mob is up, target it
             mq.cmd('/target id ' .. spawnID)
@@ -226,11 +318,11 @@ end
             -- Named not up, try to target nearest PH
             local phList = require('Hunterhood.ph_list')
             local phs = phList.getPlaceholders(mobName, zoneID)
-            
+
             if phs and #phs > 0 then
                 local nearestPH = nil
                 local nearestDist = 999999
-                
+
                 for _, ph in ipairs(phs) do
                     local phID = helpers.findSpawn(ph, nameMap)
                     if phID > 0 then
@@ -244,7 +336,7 @@ end
                         end
                     end
                 end
-                
+
                 if nearestPH then
                     local phName = mq.TLO.Spawn(nearestPH).CleanName()
                     mq.cmd('/target id ' .. nearestPH)
@@ -257,7 +349,7 @@ end
                 printf('\arNo PHs defined for %s', mobName)
             end
         end
-        
+
         return false
     end
 
@@ -292,11 +384,18 @@ end
                 local spawnName = spawn.CleanName()
                 local spawnDistance = spawn.Distance3D() or math.huge
 
-                -- Check if this is a named mob (using nameMap if available)
+                -- Check if this is a named mob (using nameMap if available).
+                -- Custom entries are substring patterns, so any matching live
+                -- NPC counts as a named target for add handling.
                 local isNamed = false
                 for _, mob in ipairs(hoodAch.Spawns) do
                     local mobName = nameMap and nameMap[mob.name] or mob.name
-                    if mobName == spawnName then
+                    if mob.isCustom then
+                        if helpers.spawnNameMatches(spawnName, mobName) then
+                            isNamed = true
+                            break
+                        end
+                    elseif mobName == spawnName then
                         isNamed = true
                         break
                     end
@@ -471,19 +570,19 @@ end
     -- @param spawn table - The spawn to check
     -- @return boolean - True if spawn has valid path, false otherwise
     function helpers.hasValidPath(spawn)
-        if not spawn or not spawn() then 
-            return false 
+        if not spawn or not spawn() then
+            return false
         end
-        
+
         local pathLength = mq.TLO.Navigation.PathLength("id " .. spawn.ID())()
         local hasPath = pathLength and pathLength > 0
-        
-        -- printf("DEBUG: Spawn '%s' (ID: %d) -> PathLength: %s, HasPath: %s", 
-        --     spawn.CleanName() or "unknown", 
-        --     spawn.ID(), 
+
+        -- printf("DEBUG: Spawn '%s' (ID: %d) -> PathLength: %s, HasPath: %s",
+        --     spawn.CleanName() or "unknown",
+        --     spawn.ID(),
         --     pathLength and tostring(pathLength) or "nil",
         --     hasPath and "YES" or "NO")
-        
+
         return hasPath
     end
 
@@ -499,7 +598,7 @@ end
         local pathCache = helpers.pathCache or {}
         local lastCacheClear = helpers.lastCacheClear or 0
         local CACHE_DURATION = 5 -- seconds
-        
+
         -- Clear cache every CACHE_DURATION seconds
         if now - lastCacheClear > CACHE_DURATION then
             pathCache = {}
@@ -531,10 +630,10 @@ end
 
         for _, candidate in ipairs(candidates) do
             if checked >= (maxCandidates or 5) then break end
-            
+
             -- Check cache first
             local pathLength = pathCache[candidate.id]
-            
+
             if not pathLength then
                 -- Not in cache, calculate path
                 pathLength = mq.TLO.Navigation.PathLength(candidate.id)()
@@ -561,7 +660,7 @@ end
     function helpers.getGroupInvisInfo()
         local groupInfo = {}
         local groupSize = mq.TLO.Group.GroupSize() or 0
-        
+
         -- Add script runner first
         local myClass = mq.TLO.Me.Class() or ""
         table.insert(groupInfo, {
@@ -571,7 +670,7 @@ end
             isMerc = false,
             isRunner = true
         })
-        
+
         -- Add other group members
         if groupSize > 1 then
             for i = 1, groupSize - 1 do
@@ -590,23 +689,23 @@ end
                 end
             end
         end
-        
+
         return groupInfo
     end
-    
+
     -- Determine best invisibility method based on group composition
     -- @return table - Invis method info with priority and command
     function helpers.getBestInvisMethod()
         local groupInfo = helpers.getGroupInvisInfo()
         local availableMethods = {}
-        
+
         -- Define invisibility methods with their priorities (lower number = higher priority)
         local invisMethods = {
             {
                 name = "Bard AA",
                 priority = 1,
                 classes = {"Bard"},
-                commands = {"/alt act 231", "/squelch /noparse /docommand /dgza /alt act 231"}, -- Shauri's Sonorous Clouding 
+                commands = {"/alt act 231", "/squelch /noparse /docommand /dgza /alt act 231"}, -- Shauri's Sonorous Clouding
                 aaRequired = false,
                 levelRequired = 110
             },
@@ -651,7 +750,7 @@ end
                 levelRequired = 85
             },
         }
-        
+
         -- Check which methods are available based on group composition
         for _, member in ipairs(groupInfo) do
             if not member.isMerc then -- Skip mercenaries
@@ -663,7 +762,7 @@ end
                             if member.level >= method.levelRequired then
                                 -- For AA abilities, we could add additional checks here
                                 -- For now, assume they have the AA if they meet level requirement
-                                
+
                                 table.insert(availableMethods, {
                                     member = member,
                                     method = method
@@ -674,12 +773,12 @@ end
                 end
             end
         end
-        
+
         -- Sort by priority (lower number = higher priority)
-        table.sort(availableMethods, function(a, b) 
-            return a.method.priority < b.method.priority 
+        table.sort(availableMethods, function(a, b)
+            return a.method.priority < b.method.priority
         end)
-        
+
         -- Return the best available method
         if #availableMethods > 0 then
             local best = availableMethods[1]
@@ -687,56 +786,56 @@ end
                 member = best.member,
                 method = best.method,
                 commands = best.method.commands,
-                description = string.format("%s (%s - %s)", 
-                    best.method.name, 
-                    best.member.name, 
+                description = string.format("%s (%s - %s)",
+                    best.method.name,
+                    best.member.name,
                     best.member.class)
             }
         end
-        
+
         return nil -- No invisibility method available
     end
-    
+
     -- Cast invisibility using the best available method
     -- @return boolean - True if invisibility was cast, false otherwise
     function helpers.castGroupInvisibility()
         local invisMethod = helpers.getBestInvisMethod()
-        
+
         if not invisMethod then
             printf("\arNo group invisibility method available")
             return false
         end
-        
+
         printf("\ayCasting invisibility: %s", invisMethod.description)
-        
+
         -- Execute all commands for this method
         for _, command in ipairs(invisMethod.commands) do
             mq.cmd("/squelch " .. command)
         end
-        
+
         return true
     end
-    
+
     -- Debug function to show available invisibility methods
     function helpers.debugInvisMethods()
         local groupInfo = helpers.getGroupInvisInfo()
         local invisMethod = helpers.getBestInvisMethod()
-        
+
         printf("\a#f8bd21=== Invisibility Debug Info ===")
         printf("\ayGroup Members:")
         for _, member in ipairs(groupInfo) do
             local mercTag = member.isMerc and " (Merc)" or ""
             local runnerTag = member.isRunner and " (You)" or ""
-            printf("  - %s%s: Level %d %s%s", 
+            printf("  - %s%s: Level %d %s%s",
                 member.name, mercTag, member.level, member.class, runnerTag)
         end
-        
+
         if invisMethod then
             printf("\a#f8bd21Best Available Method: %s", invisMethod.description)
         else
             printf("\arNo invisibility methods available in group")
         end
-        
+
         printf("\a#f8bd21=== End Debug Info ===")
     end
 
@@ -746,7 +845,7 @@ end
         if not useInvis then
             return false
         end
-        
+
         -- Check for any NPC targets on extended target (ignore PCs)
         local xtargetCount = mq.TLO.Me.XTarget() or 0
         local hasNPCOnXTarget = false
@@ -812,38 +911,38 @@ end
     -- Function to check for non-guild members within range (for panic detection)
     function helpers.checkNonGuildInRange(maxRange)
         maxRange = maxRange or 200 -- Default 200 range
-        
+
         -- Get your guild name
         local my_guild = mq.TLO.Me.Guild() or ""
         local in_guild = my_guild ~= "" and my_guild ~= "unknown"
-        
+
         -- Get all PC spawns
         local spawn_filter = function(spawn)
             return spawn.Type() == "PC" and spawn.ID() ~= mq.TLO.Me.ID() and (spawn.Distance3D() or 999) <= maxRange
         end
-        
+
         local pc_spawns = mq.getFilteredSpawns(spawn_filter)
         local nonGuildCount = 0
-        
+
         for _, spawn_obj in ipairs(pc_spawns) do
             if spawn_obj and spawn_obj.Name and spawn_obj.Name() then
                 local guild = ""
-                
+
                 -- Get guild information with fallbacks
                 local freshSpawn = mq.TLO.Spawn(spawn_obj.ID())
                 if freshSpawn() then
                     guild = freshSpawn.Guild() or ""
                 end
-                
+
                 if guild == "unknown" or guild == "" then
                     local nameSpawn = mq.TLO.Spawn("pc " .. spawn_obj.Name())
                     if nameSpawn() then
                         guild = nameSpawn.Guild() or ""
                     end
                 end
-                
+
                 if guild == "unknown" then guild = "" end
-                
+
                 -- If not in your guild (or no guild), count it
                 if in_guild then
                     if guild ~= my_guild then
@@ -855,7 +954,7 @@ end
                 end
             end
         end
-        
+
         return nonGuildCount
     end
 

@@ -23,13 +23,15 @@ local zHighValue = 9999 -- State variable for Z-High (max range)
 local zLowValue = -9999 -- State variable for Z-Low (max range)
 local distanceSettingsEnabled = true -- Always enabled
 local prioritizeNamedMobs = true -- Prioritize named mobs over placeholders when enabled
+local customMatchCandidateLimit = 50 -- Cap path checks for very broad custom patterns
 local checkGroupDistance = true -- Check if group members are within 120 feet before engaging
-local autoResumeEnabled = true -- Auto resume navigation after 5 seconds if stopped
+local autoResumeEnabled = true -- Auto resume navigation after 5 seconds if stopped before combat
 local autoRemoveEnabled = false -- Auto uncheck named mobs whose achievement objective is already complete
 local autoRemoveNextCheck = 0 -- Throttle timestamp for the Auto Remove check
 local autoResumeTime = 0 -- Time when navigation stopped for auto resume
 local wasNavActiveBeforeStop = false -- Track if navigation was active before stop
 local stopButtonClicked = false -- Track if stop was clicked intentionally
+local intentionalNavStop = false -- Track scripted /nav stops so they never auto-resume
 local previousNavActive = false -- Track previous navActive state for movement detection
 local previousMQNavActive = false -- Track previous MQ navigation active state
 local referenceX = 0 -- Static reference X coordinate for drawing circle on map
@@ -44,7 +46,7 @@ local lastNonGuildCount = 0 -- Track previous count to detect changes
 local panicTriggered = false -- Track if panic has been triggered this session
 local panicCoroutine = nil -- Coroutine for panic invisibility logic
 
-BL.info('HunterHood v2.41 loaded')
+BL.info('HunterHood v2.43 loaded')
 -- Play startup sound
 --helpers.playSound("hood.wav")
 -- Reset pull radius on script startup
@@ -87,6 +89,25 @@ local function triggerPanic()
     panicEnabled = false
 end
 
+-- Internal /nav stops are deliberate. Flag them so the auto-resume detector
+-- does not mistake them for a movement interruption.
+local function stopScriptNav()
+    intentionalNavStop = true
+    if mq.TLO.Navigation.Active() then
+        mq.cmd("/nav stop")
+    end
+end
+
+-- True once we've reached the nav target or entered combat. Auto-resume must
+-- not fire here: re-issuing /nav would stomp the stick/face routine.
+local function engagedWithNavTarget()
+    if mq.TLO.Me.Combat() then return true end
+    if currentNavTarget and currentNavTarget() and not currentNavTarget.Dead() then
+        return (currentNavTarget.Distance3D() or math.huge) <= 60
+    end
+    return false
+end
+
 -- Function to handle navigation to targets
 local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
     return coroutine.create(function()
@@ -95,17 +116,55 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
         local currentTarget = nil
         local navComplete = true
         local engagedTarget = nil
-        local currentMobNames = {}
         local lastStickTime = 0
+
+        -- Keep the melee stick/facing maintained while engaged. This must run
+        -- from the existing coroutine too, not only when a new coroutine is
+        -- created, otherwise manually breaking nav can leave us turned away.
+        local function maintainCombatPosition()
+            local currentTime = os.clock()
+            if not lastStickTime or (currentTime - lastStickTime) >= 2 then
+                mq.cmd("/stick 10 moveback")
+                if not helpers.FacingTarget() then
+                    mq.cmd("/face fast")
+                end
+                lastStickTime = currentTime
+            end
+        end
+
+        -- A current target stays selected if its live name matches a checked
+        -- entry. Normal entries are exact; custom entries are substrings.
+        local function targetMatchesCheckedMobs(targetSpawn, checkedMobs)
+            if not targetSpawn or not targetSpawn() then return false end
+            local targetName = targetSpawn.CleanName()
+            if not targetName or targetName == '' then return false end
+
+            for _, mob in ipairs(checkedMobs) do
+                if mob.isCustom then
+                    if helpers.spawnNameMatches(targetName, mob.name) then
+                        return true
+                    end
+                elseif mob.name:lower() == targetName:lower() then
+                    return true
+                end
+            end
+
+            return false
+        end
 
         while navActive do
             ::continue::
             -- Update zone ID each iteration in case of zone change
             currentZoneID = mq.TLO.Zone.ID()
 
-            -- If we have an engaged target that's still valid, skip target selection
+            -- If we have an engaged target that's still valid, skip target
+            -- selection but keep stick/facing maintained. Don't fight MQ nav
+            -- while it is actively moving us.
             if engagedTarget and engagedTarget() and not engagedTarget.Dead() and
                 mq.TLO.Me.Combat() and mq.TLO.Target.ID() == engagedTarget.ID() then
+                if not mq.TLO.Navigation.Active() then
+                    maintainCombatPosition()
+                end
                 coroutine.yield()
             else
                 if not mq.TLO.Me.Combat() or
@@ -122,9 +181,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                     if not currentTarget or not currentTarget() or currentTarget.Dead() then
                         printf("\arAdd detected: \ay%s\ar - Engaging", addSpawn.CleanName())
                         -- Only stop navigation if we're actually navigating
-                        if mq.TLO.Navigation.Active() then
-                            mq.cmd("/nav stop")
-                        end
+                        stopScriptNav()
                         mq.cmdf("/target id %d", addSpawn.ID())
                         currentTarget = addSpawn
                         engagedTarget = addSpawn
@@ -143,7 +200,6 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                     for _, spawn in ipairs(hoodAch.Spawns) do
                         if mobCheckboxes[spawn.name] then
                             table.insert(checkedMobs, spawn)
-                            currentMobNames[spawn.name] = true
                         end
                     end
 
@@ -157,53 +213,77 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                     end
 
                     -- If current target is no longer checked, clear it
-                    if currentTarget and not currentMobNames[currentTarget.CleanName()] then
+                    if currentTarget and not targetMatchesCheckedMobs(currentTarget, checkedMobs) then
                         currentTarget = nil
                     end
 
                     if #checkedMobs > 0 then
                     -- First collect all valid candidates within reference point range
                     local validCandidates = {}
+                    local seenCandidates = {}
                     local totalChecked = 0
+
+                    local function considerCandidate(candidateSpawn, isNamedCandidate)
+                        if not candidateSpawn or not candidateSpawn() or candidateSpawn.Dead() then
+                            return
+                        end
+
+                        local candidateID = candidateSpawn.ID()
+                        if not candidateID or candidateID <= 0 or seenCandidates[candidateID] then
+                            return
+                        end
+
+                        if distanceSettingsEnabled then
+                            local refDistance2D = helpers.distanceFromReference2D(candidateID, referenceX, referenceY)
+                            if refDistance2D > pullRadius then return end
+
+                            local zInRange = helpers.checkZDistance(candidateID, zHighValue, zLowValue, referenceZ)
+                            if not zInRange then return end
+                        end
+
+                        if not helpers.hasValidPath(candidateSpawn) then return end
+
+                        seenCandidates[candidateID] = true
+                        table.insert(validCandidates, { spawn = candidateSpawn, isNamed = isNamedCandidate })
+                    end
 
                     -- Collect all valid spawns (both named and placeholders) within reference range
                     for _, mob in ipairs(checkedMobs) do
-                        -- Check named mob first
-                        local spawnID = helpers.findSpawn(mob.name, nameMap)
-                        totalChecked = totalChecked + 1
-                        if spawnID ~= nil and spawnID > 0 then
-                            local spawn = mq.TLO.Spawn(spawnID)
-                            if spawn() and not spawn.Dead() then
-                                local refDistance = helpers.distanceFromReference(spawn.ID(), referenceX, referenceY, referenceZ)
-                                local refDistance2D = helpers.distanceFromReference2D(spawn.ID(), referenceX, referenceY)
-                                local zInRange, zDiff = helpers.checkZDistance(spawn.ID(), zHighValue, zLowValue, referenceZ)
-                                local hasPath = helpers.hasValidPath(spawn)
-                                local playerDistance = spawn.Distance3D() or 0
+                        if mob.isCustom then
+                            -- Custom entries match every live NPC containing the
+                            -- pattern. They are intentionally never given a PH list.
+                            local matches = helpers.findMatchingSpawns(mob.name, currentZoneID)
+                            totalChecked = totalChecked + #matches
 
-                                if (not distanceSettingsEnabled or (zInRange and refDistance2D <= pullRadius)) and hasPath then
-                                    table.insert(validCandidates, {spawn = spawn, isNamed = true})
-                                end
+                            -- Guard against very broad patterns (for example "a")
+                            -- turning into hundreds of path checks per tick. Keep
+                            -- the nearest matches, which is what selection uses.
+                            local matchCount = #matches
+                            if matchCount > customMatchCandidateLimit then
+                                table.sort(matches, function(a, b)
+                                    return (a.Distance3D() or math.huge) < (b.Distance3D() or math.huge)
+                                end)
+                                matchCount = customMatchCandidateLimit
                             end
-                        end
+                            for i = 1, matchCount do
+                                considerCandidate(matches[i], true)
+                            end
+                        else
+                            -- Normal achievement entries keep exact-name matching.
+                            local spawnID = helpers.findSpawn(mob.name, nameMap)
+                            totalChecked = totalChecked + 1
+                            if spawnID ~= nil and spawnID > 0 then
+                                considerCandidate(mq.TLO.Spawn(spawnID), true)
+                            end
 
-                        -- Check placeholders for this mob
-                        local placeholders = phList.getPlaceholders(mob.name, currentZoneID)
-                        if placeholders and type(placeholders) == "table" then
-                            for _, phName in ipairs(placeholders) do
-                                local phID = helpers.findSpawn(phName, nameMap)
-                                totalChecked = totalChecked + 1
-                                if phID ~= nil and phID > 0 then
-                                    local phSpawn = mq.TLO.Spawn(phID)
-                                    if phSpawn() and not phSpawn.Dead() then
-                                        local refDistance = helpers.distanceFromReference(phSpawn.ID(), referenceX, referenceY, referenceZ)
-                                        local refDistance2D = helpers.distanceFromReference2D(phSpawn.ID(), referenceX, referenceY)
-                                        local zInRange, zDiff = helpers.checkZDistance(phSpawn.ID(), zHighValue, zLowValue, referenceZ)
-                                        local hasPath = helpers.hasValidPath(phSpawn)
-                                        local playerDistance = phSpawn.Distance3D() or 0
-
-                                        if (not distanceSettingsEnabled or (zInRange and refDistance2D <= pullRadius)) and hasPath then
-                                            table.insert(validCandidates, {spawn = phSpawn, isNamed = false})
-                                        end
+                            -- Check placeholders for this mob
+                            local placeholders = phList.getPlaceholders(mob.name, currentZoneID)
+                            if placeholders and type(placeholders) == "table" then
+                                for _, phName in ipairs(placeholders) do
+                                    local phID = helpers.findSpawn(phName, nameMap)
+                                    totalChecked = totalChecked + 1
+                                    if phID ~= nil and phID > 0 then
+                                        considerCandidate(mq.TLO.Spawn(phID), false)
                                     end
                                 end
                             end
@@ -261,9 +341,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                                 local hasAdd, addSpawn = helpers.hasNonPHTargets(phList, hoodAch, currentZoneID)
                                 if hasAdd and addSpawn and (not engagedTarget or engagedTarget.ID() ~= addSpawn.ID()) then
                                     printf("\arAdd detected: \ay%s\ar - Engaging", addSpawn.CleanName())
-                                    if mq.TLO.Navigation.Active() then
-                                        mq.cmd("/nav stop")
-                                    end
+                                    stopScriptNav()
                                     mq.cmdf("/target id %d", addSpawn.ID())
                                     currentTarget = addSpawn
                                     engagedTarget = addSpawn
@@ -333,7 +411,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                                     if hasAdd and addSpawn and (not engagedTarget or engagedTarget.ID() ~= addSpawn.ID()) then
                                         printf("\arAdd detected during navigation: \ay%s\ar - Engaging",
                                             addSpawn.CleanName())
-                                        mq.cmd("/nav stop")
+                                        stopScriptNav()
                                         mq.cmdf("/target id %d", addSpawn.ID())
                                         mq.cmdf("/nav id %d log=error", addSpawn.ID())
                                         currentTarget = addSpawn
@@ -347,7 +425,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                                     if targetDistance > 100 and helpers.groupNeedsInvis() then
                                         printf("\ayGroup needs invisibility during navigation - recasting...")
                                         -- Clear any existing navigation to prevent movement during cast
-                                        mq.cmd("/nav stop")
+                                        stopScriptNav()
 
                                         -- Cast invisibility on group and self until successful or nav is stopped
                                         while navActive and helpers.groupNeedsInvis() and targetDistance > 100 do
@@ -449,9 +527,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                             mq.cmdf("/nav id %d log=error", currentTarget.ID())
                         else
                             -- Stop navigation if we're close enough (within 20 feet)
-                            if mq.TLO.Navigation.Active() then
-                                mq.cmd("/nav stop")
-                            end
+                            stopScriptNav()
                         end
 
                         -- Wait a bit before checking again
@@ -476,15 +552,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                             end
 
                             if mq.TLO.Me.Combat() then
-                                -- Only execute stick once every 2 seconds
-                                local currentTime = os.clock()
-                                if not lastStickTime or (currentTime - lastStickTime) >= 2 then
-                                    mq.cmd("/stick 10 moveback")
-                                    if not helpers.FacingTarget() then
-                                        mq.cmd("/face fast")
-                                    end
-                                    lastStickTime = currentTime
-                                end
+                                maintainCombatPosition()
                             end
                         end
 
@@ -593,12 +661,75 @@ local function getCustomNamed(zoneID)
     return customNamedByZone[tostring(zoneID)] or {}
 end
 
-local function buildCustomSpawn(name)
+-- Custom tooltips rebuild at most every 250ms. This keeps the displayed
+-- distances effectively live without sorting and reading Distance3D() every
+-- ImGui frame while the mouse is parked over a row.
+local customTooltipCache = {}
+local CUSTOM_TOOLTIP_CACHE_MS = 250
+local CUSTOM_TOOLTIP_MAX_ROWS = 20
+
+local function getCustomTooltipRows(zoneID, pattern)
+    if type(pattern) ~= 'string' then return {}, 0 end
+    local trimmed = pattern:match('^%s*(.-)%s*$')
+    if trimmed == '' then return {}, 0 end
+
+    local key = tostring(zoneID) .. '\1' .. trimmed:lower()
+    local now = mq.gettime()
+    local cached = customTooltipCache[key]
+    if cached and (now - cached.time) < CUSTOM_TOOLTIP_CACHE_MS then
+        return cached.rows, cached.total
+    end
+
+    local matches = helpers.findMatchingSpawns(trimmed, zoneID) or {}
+    local rows = {}
+    for _, match in ipairs(matches) do
+        if match() and not match.Dead() then
+            rows[#rows + 1] = {
+                name = match.CleanName() or "unknown",
+                distance = match.Distance3D(),
+            }
+        end
+    end
+    table.sort(rows, function(a, b)
+        return (a.distance or math.huge) < (b.distance or math.huge)
+    end)
+
+    local total = #rows
+    local shown = math.min(total, CUSTOM_TOOLTIP_MAX_ROWS)
+    local top = {}
+    for i = 1, shown do
+        top[i] = rows[i]
+    end
+
+    -- Keep the cache from growing without bound.
+    local count = 0
+    for cacheKey, entry in pairs(customTooltipCache) do
+        count = count + 1
+        if (now - entry.time) > 4000 then
+            customTooltipCache[cacheKey] = nil
+        end
+    end
+    if count > 64 then
+        customTooltipCache = {}
+    end
+
+    customTooltipCache[key] = { time = now, rows = top, total = total }
+    return top, total
+end
+
+local function buildCustomSpawn(name, zoneID)
     local mappedName = nameMap[name] or name
+    -- Custom entries are partial-name patterns, so use the nearest live match
+    -- for the display ID. It is only used for stable ImGui IDs.
+    local id = 0
+    if not zoneID or zoneID == mq.TLO.Zone.ID() then
+        local nearest = helpers.findNearestMatchingSpawn(mappedName, zoneID)
+        id = nearest and nearest.ID() or 0
+    end
     return {
         name = mappedName,
         done = false,
-        id = helpers.findSpawn(mappedName, nameMap) or 0,
+        id = id,
         isCustom = true,
     }
 end
@@ -626,7 +757,7 @@ local function addCustomNamed(zoneID, name)
     end
 
     table.insert(list, 1, name)
-    table.insert(hoodAch.Spawns, 1, buildCustomSpawn(name))
+    table.insert(hoodAch.Spawns, 1, buildCustomSpawn(name, zoneID))
     mq.pickle(CUSTOM_NAMED_FILE, customNamedByZone)
     return true
 end
@@ -1250,7 +1381,7 @@ local function RenderOptionsWindow()
 
             if ImGui.IsItemHovered() then
                 ImGui.PushStyleColor(ImGuiCol.Text, 0.973, 0.741, 0.129, 1) -- Gold tooltip text
-                ImGui.SetTooltip("Automatically resume navigation 5 seconds after breaking it by movement")
+                ImGui.SetTooltip("Automatically resume navigation 5 seconds after breaking it before combat. Once engaged, it never interrupts stick/facing.")
                 ImGui.PopStyleColor(1)
             end
 
@@ -1589,7 +1720,7 @@ local function updateHoodAchievement(zoneID)
     for i = #customNames, 1, -1 do
         local customName = customNames[i]
         if type(customName) == 'string' and customName ~= '' then
-            table.insert(hoodAch.Spawns, 1, buildCustomSpawn(customName))
+            table.insert(hoodAch.Spawns, 1, buildCustomSpawn(customName, zoneID))
         end
     end
 
@@ -1856,7 +1987,7 @@ local function renderHoodTab()
         ImGui.SetColumnWidth(0, col1Width)             -- Left side for "Completed" text
         ImGui.SetColumnWidth(1, col2Width + col3Width) -- Right side for "Check All"
 
-        -- Left column: Completed text + add named NPC button
+        -- Left column: Completed text + add custom NPC button
         ImGui.Text(completedText)
         ImGui.SameLine(0, 6)
         ImGui.PushStyleColor(ImGuiCol.Button, 0, 0, 0, 0)
@@ -1871,7 +2002,7 @@ local function renderHoodTab()
         ImGui.PopStyleVar()
         ImGui.PopStyleColor(4)
         if ImGui.IsItemHovered() then
-            ImGui.SetTooltip("Add a custom NPC to this list")
+            ImGui.SetTooltip("Add a custom NPC to this list (partial names allowed)")
         end
 
         -- Gold circle toggle: hollow = show all, filled = show only checked mobs
@@ -1909,8 +2040,9 @@ local function renderHoodTab()
 
         -- Popup for manually adding a named NPC
         if ImGui.BeginPopup("##add_named_npc_popup") then
-            ImGui.TextColored(0.973, 0.741, 0.129, 1, "Add Named NPC")
+            ImGui.TextColored(0.973, 0.741, 0.129, 1, "Add custom NPC")
             ImGui.Separator()
+            ImGui.TextDisabled("Partial names allowed (case-insensitive)")
             ImGui.SetNextItemWidth(200)
             if ImGui.IsWindowAppearing() then
                 ImGui.SetKeyboardFocusHere()
@@ -1938,7 +2070,7 @@ local function renderHoodTab()
                 end
             elseif addTargetClicked then
                 local target = mq.TLO.Target
-                if target() and target.ID() > 0 and target.Type() ~= "PC" then
+                if target() and target.ID() > 0 and target.Type() == "NPC" and not target.Dead() then
                     local targetName = target.CleanName() or target.Name()
                     if targetName and targetName ~= "" and addCustomNamed(hoodAch.zoneID, targetName) then
                         printf('\ayAdded target \ag%s\ay to the Hood list', targetName)
@@ -2006,53 +2138,59 @@ local function renderHoodTab()
             end
             ImGui.SameLine(0, 5)
 
-            -- Get PH count and display it
+            -- Get PH count and display it. Custom entries are partial-name
+            -- patterns, so show how many live NPCs currently match instead.
             local phs = {}
+            local totalSpawned = 0
+            local phCounts = {}
+            local customMatches = nil
 
-            -- First try with the exact name
-            local rawPhs = ph_list.getPlaceholders(spawn.name, hoodAch.zoneID)
+            if spawn.isCustom then
+                customMatches = helpers.findMatchingSpawns(spawn.name, hoodAch.zoneID)
+                totalSpawned = #customMatches
+            else
+                -- First try with the exact name
+                local rawPhs = ph_list.getPlaceholders(spawn.name, hoodAch.zoneID)
 
-            -- If no placeholders found, try with the mapped name
-            if (not rawPhs or #rawPhs == 0) and nameMap[spawn.name] then
-                rawPhs = ph_list.getPlaceholders(nameMap[spawn.name], hoodAch.zoneID) or {}
-            end
+                -- If no placeholders found, try with the mapped name
+                if (not rawPhs or #rawPhs == 0) and nameMap[spawn.name] then
+                    rawPhs = ph_list.getPlaceholders(nameMap[spawn.name], hoodAch.zoneID) or {}
+                end
 
-            -- Fallback: Try the same method as the tooltip
-            if (not rawPhs or #rawPhs == 0) then
-                local allZoneMobs = ph_list.getNamedMobsInZone(hoodAch.zoneID)
-                if allZoneMobs and type(allZoneMobs) == "table" then
-                    local normalizedTarget = helpers.normalizeName(spawn.name)
-                    for _, mobName in ipairs(allZoneMobs) do
-                        if helpers.normalizeName(mobName) == normalizedTarget then
-                            rawPhs = ph_list.getPlaceholders(mobName, hoodAch.zoneID)
-                            if type(rawPhs) ~= "table" then
-                                rawPhs = {}
+                -- Fallback: Try the same method as the tooltip
+                if (not rawPhs or #rawPhs == 0) then
+                    local allZoneMobs = ph_list.getNamedMobsInZone(hoodAch.zoneID)
+                    if allZoneMobs and type(allZoneMobs) == "table" then
+                        local normalizedTarget = helpers.normalizeName(spawn.name)
+                        for _, mobName in ipairs(allZoneMobs) do
+                            if helpers.normalizeName(mobName) == normalizedTarget then
+                                rawPhs = ph_list.getPlaceholders(mobName, hoodAch.zoneID)
+                                if type(rawPhs) ~= "table" then
+                                    rawPhs = {}
+                                end
+                                break
                             end
-                            break
                         end
                     end
                 end
-            end
 
-            -- Process the placeholders we found
-            for _, ph in ipairs(rawPhs or {}) do
-                table.insert(phs, ph)
-            end
+                -- Process the placeholders we found
+                for _, ph in ipairs(rawPhs or {}) do
+                    table.insert(phs, ph)
+                end
 
-            local totalSpawned = 0
-            local phCounts = {}
-
-            for _, ph in ipairs(phs) do
-                local phID = helpers.findSpawn(ph, nameMap)
-                if phID > 0 then
-                    local phSpawn = mq.TLO.Spawn(phID)
-                    if phSpawn() and not phSpawn.Dead() then
-                        local cleanName = phSpawn.CleanName() or ph
-                        -- Use SpawnCount with exact matching to get the real count
-                        local count = mq.TLO.SpawnCount('npc ="' .. cleanName .. '"')() or 0
-                        if count > 0 then
-                            phCounts[cleanName] = count
-                            totalSpawned = totalSpawned + count
+                for _, ph in ipairs(phs) do
+                    local phID = helpers.findSpawn(ph, nameMap)
+                    if phID > 0 then
+                        local phSpawn = mq.TLO.Spawn(phID)
+                        if phSpawn() and not phSpawn.Dead() then
+                            local cleanName = phSpawn.CleanName() or ph
+                            -- Use SpawnCount with exact matching to get the real count
+                            local count = mq.TLO.SpawnCount('npc ="' .. cleanName .. '"')() or 0
+                            if count > 0 then
+                                phCounts[cleanName] = count
+                                totalSpawned = totalSpawned + count
+                            end
                         end
                     end
                 end
@@ -2072,7 +2210,12 @@ local function renderHoodTab()
             ImGui.SetWindowFontScale(1.0)
             ImGui.SameLine()
 
-            local isSpawned = mq.TLO.SpawnCount("npc " .. spawn.name)() > 0
+            local isSpawned
+            if spawn.isCustom then
+                isSpawned = customMatches and #customMatches > 0
+            else
+                isSpawned = mq.TLO.SpawnCount("npc " .. spawn.name)() > 0
+            end
             if isSpawned then
                 ImGui.PushStyleColor(ImGuiCol.Text, 0.973, 0.741, 0.129, 1)
             else
@@ -2090,53 +2233,106 @@ local function renderHoodTab()
 
             -- Handle right-click targeting
             if ImGui.IsItemClicked(1) then -- Right click (button 1)
-                helpers.targetMobOrPH(spawn.name, hoodAch.zoneID, nameMap)
+                if spawn.isCustom then
+                    local nearest = helpers.findNearestMatchingSpawn(spawn.name, hoodAch.zoneID)
+                    if nearest then
+                        mq.cmd('/target id ' .. nearest.ID())
+                        printf('\a#f8bd21Targeted matching NPC: %s (ID: %d)',
+                            nearest.CleanName() or spawn.name, nearest.ID())
+                    else
+                        printf('\arNo live NPCs matching %s in zone', spawn.name)
+                    end
+                else
+                    helpers.targetMobOrPH(spawn.name, hoodAch.zoneID, nameMap)
+                end
             end
             if selected and ImGui.IsMouseDoubleClicked(0) then
-                -- First check if the named mob is up
-                local spawnID = helpers.findSpawn(spawn.name, nameMap)
-                if spawnID > 0 then
-                    mq.cmdf('/nav id %d log=error', spawnID)
-                    printf('\ayMoving to \ag%s', spawn.name)
+                if spawn.isCustom then
+                    -- Custom patterns have no PH list; navigate to the
+                    -- nearest live NPC whose name matches the pattern.
+                    local nearest, distance = helpers.findNearestMatchingSpawn(spawn.name, hoodAch.zoneID)
+                    if nearest then
+                        mq.cmdf('/nav id %d log=error', nearest.ID())
+                        printf('\ayMoving to \ag%s\ay (matches \ag%s\ay, %.1f away)',
+                            nearest.CleanName() or spawn.name, spawn.name, distance or 0)
+                    else
+                        printf('\arNo live NPCs matching \ag%s\ar in zone', spawn.name)
+                    end
                 else
-                    -- Named mob not up, try to find a placeholder
-                    local phList = require("Hunterhood.ph_list")
-                    local placeholders = phList.getPlaceholders(spawn.name, hoodAch.zoneID)
-                    local nearestPh = nil
-                    local minDist = math.huge
+                    -- First check if the named mob is up
+                    local spawnID = helpers.findSpawn(spawn.name, nameMap)
+                    if spawnID > 0 then
+                        mq.cmdf('/nav id %d log=error', spawnID)
+                        printf('\ayMoving to \ag%s', spawn.name)
+                    else
+                        -- Named mob not up, try to find a placeholder
+                        local phList = require("Hunterhood.ph_list")
+                        local placeholders = phList.getPlaceholders(spawn.name, hoodAch.zoneID)
+                        local nearestPh = nil
+                        local minDist = math.huge
 
-                    if placeholders and #placeholders > 0 then
-                        for _, phName in ipairs(placeholders) do
-                            local phID = helpers.findSpawn(phName, nameMap)
-                            if phID > 0 then
-                                local phSpawn = mq.TLO.Spawn(phID)
-                                if phSpawn() and not phSpawn.Dead() then
-                                    local dist = phSpawn.Distance3D() or math.huge
-                                    if dist < minDist then
-                                        minDist = dist
-                                        nearestPh = phSpawn
+                        if placeholders and #placeholders > 0 then
+                            for _, phName in ipairs(placeholders) do
+                                local phID = helpers.findSpawn(phName, nameMap)
+                                if phID > 0 then
+                                    local phSpawn = mq.TLO.Spawn(phID)
+                                    if phSpawn() and not phSpawn.Dead() then
+                                        local dist = phSpawn.Distance3D() or math.huge
+                                        if dist < minDist then
+                                            minDist = dist
+                                            nearestPh = phSpawn
+                                        end
                                     end
                                 end
                             end
-                        end
 
-                        if nearestPh then
-                            mq.cmdf('/nav id %d log=error', nearestPh.ID())
-                            printf('\ayNamed \ag%s\ay not up, moving to nearest PH: \ag%s', spawn.name,
-                                nearestPh.CleanName() or "unknown")
+                            if nearestPh then
+                                mq.cmdf('/nav id %d log=error', nearestPh.ID())
+                                printf('\ayNamed \ag%s\ay not up, moving to nearest PH: \ag%s', spawn.name,
+                                    nearestPh.CleanName() or "unknown")
+                            else
+                                printf('\arNo placeholders found for \ag%s\ar in zone', spawn.name)
+                            end
                         else
                             printf('\arNo placeholders found for \ag%s\ar in zone', spawn.name)
                         end
-                    else
-                        printf('\arNo placeholders found for \ag%s\ar in zone', spawn.name)
                     end
                 end
             end
             ImGui.PopID()
             ImGui.PopStyleColor()
 
-            -- Tooltip for PH info
+            -- Tooltip for PH info (custom entries show live pattern matches)
             if ImGui.IsItemHovered() then
+                if spawn.isCustom then
+                    local rows, total = getCustomTooltipRows(hoodAch.zoneID, spawn.name)
+                    if total > 0 then
+                        ImGui.BeginTooltip()
+                        ImGui.PushStyleColor(ImGuiCol.Text, 0.973, 0.741, 0.129, 1)
+                        ImGui.Text(("Matching NPCs for %s (x%d):"):format(spawn.name, total))
+                        for _, row in ipairs(rows) do
+                            ImGui.BulletText(row.name)
+                            if row.distance then
+                                ImGui.SameLine(0, 2)
+                                ImGui.PushStyleColor(ImGuiCol.Text, 0.0, 0.95, 0.0, 1)
+                                ImGui.Text(("[%.0f]"):format(row.distance))
+                                ImGui.PopStyleColor()
+                            end
+                        end
+                        if total > #rows then
+                            ImGui.TextDisabled(("... and %d more"):format(total - #rows))
+                        end
+                        ImGui.PopStyleColor()
+                        ImGui.EndTooltip()
+                    else
+                        ImGui.BeginTooltip()
+                        ImGui.PushStyleColor(ImGuiCol.Text, 0.973, 0.741, 0.129, 1)
+                        ImGui.Text(("No live NPCs matching %s"):format(spawn.name))
+                        ImGui.TextDisabled("Case-insensitive partial name")
+                        ImGui.PopStyleColor()
+                        ImGui.EndTooltip()
+                    end
+                else
                 local phList = require("Hunterhood.ph_list")
                 local normalizedSpawnName = helpers.normalizeName(spawn.name)
 
@@ -2230,6 +2426,7 @@ local function renderHoodTab()
                     end
                     ImGui.PopStyleColor()
                     ImGui.EndTooltip()
+                end
                 end
             end
 
@@ -2621,19 +2818,28 @@ while Open do
     -- Get current MQ navigation status
     local currentMQNavActive = mq.TLO.Navigation.Active() or false
 
-    -- Detect if navigation stopped by movement (not button click)
-    -- This happens when MQ navigation goes from active to inactive without stop button being clicked
-    if previousMQNavActive and not currentMQNavActive and navActive and not stopButtonClicked then
-        -- Navigation stopped without button click - likely due to movement
+    -- Arriving at the target or entering combat is not a movement break.
+    -- Re-navigating there would stomp the stick/face routine, so cancel any
+    -- pending resume as soon as we're engaged.
+    if wasNavActiveBeforeStop and engagedWithNavTarget() then
+        wasNavActiveBeforeStop = false
+        autoResumeTime = 0
+    end
+
+    -- Detect navigation that stopped before combat (manual movement/interrupt).
+    -- Scripted /nav stops and the UI stop button are intentional and never resume.
+    if previousMQNavActive and not currentMQNavActive and navActive and
+        not stopButtonClicked and not intentionalNavStop and not engagedWithNavTarget() then
         wasNavActiveBeforeStop = true
-        autoResumeTime = os.clock() + 5.0 -- Set resume time for 5 seconds from now
-        printf("\ayNavigation stopped by movement - auto-resume in 5 seconds")
+        autoResumeTime = os.clock() + 5.0
+        printf("\ayNavigation stopped before combat - auto-resume in 5 seconds")
     end
 
     -- Update previous navActive state
     previousNavActive = navActive
     previousMQNavActive = currentMQNavActive
     stopButtonClicked = false -- Reset stop button flag after checking
+    intentionalNavStop = false -- Reset scripted stop flag after checking
 
     -- Update navigation coroutine
     if navCoroutine and coroutine.status(navCoroutine) ~= "dead" then
@@ -2691,39 +2897,59 @@ while Open do
         end
     end
 
-    -- Auto resume logic
+    -- Auto resume logic. Only applies to stops that happened before combat;
+    -- once engaged we leave the existing stick/face coroutine alone.
     if autoResumeEnabled and wasNavActiveBeforeStop then
         local currentTime = os.clock()
         if currentTime >= autoResumeTime then
-            -- Check if any mobs are selected first
-            local hasCheckedMobs = false
-            if hoodAch.ID > 0 and #hoodAch.Spawns > 0 then
-                for _, spawn in ipairs(hoodAch.Spawns) do
-                    if mobCheckboxes[spawn.originalName] then
-                        hasCheckedMobs = true
-                        break
+            if engagedWithNavTarget() then
+                -- Combat/arrival happened while the timer was pending.
+                wasNavActiveBeforeStop = false
+                autoResumeTime = 0
+            else
+                -- Check if any mobs are selected first
+                local hasCheckedMobs = false
+                if hoodAch.ID > 0 and #hoodAch.Spawns > 0 then
+                    for _, spawn in ipairs(hoodAch.Spawns) do
+                        if mobCheckboxes[spawn.name] then
+                            hasCheckedMobs = true
+                            break
+                        end
                     end
                 end
-            end
 
-            if hasCheckedMobs then
-                -- Check if group needs invisibility before starting navigation
-                if useInvis and helpers.groupNeedsInvis() then
-                    printf("\ayGroup members need invisibility, casting...")
-                    mq.cmd("/squelch /noparse /docommand /dgza /alt act 231")
+                if hasCheckedMobs then
+                    -- Check if group needs invisibility before starting navigation
+                    if useInvis and helpers.groupNeedsInvis() then
+                        printf("\ayGroup members need invisibility, casting...")
+                        mq.cmd("/squelch /noparse /docommand /dgza /alt act 231")
+                    end
+
+                    local haveLiveNavTarget = currentNavTarget and currentNavTarget() and
+                        not currentNavTarget.Dead() and (currentNavTarget.ID() or 0) > 0
+                    if navActive and navCoroutine and coroutine.status(navCoroutine) ~= 'dead' and haveLiveNavTarget then
+                        -- Preserve the existing combat/target state and only restart
+                        -- movement. A new coroutine would reset lastStickTime and
+                        -- engagedTarget, then re-nav over the active /stick.
+                        mq.cmdf('/nav id %d log=error', currentNavTarget.ID())
+                        printf('\ayAuto-resumed navigation to \ag%s', currentNavTarget.CleanName() or 'target')
+                    else
+                        navActive = true
+                        -- Capture current position as static reference point
+                        referenceX = mq.TLO.Me.X() or 0
+                        referenceY = mq.TLO.Me.Y() or 0
+                        referenceZ = mq.TLO.Me.Z() or 0
+                        -- Show reference circle when navigation starts
+                        helpers.showReferenceCircle(referenceX, referenceY, referenceZ, pullRadius)
+                        navCoroutine = navigateToTargets(hoodAch, mobCheckboxes, nameMap)
+                        printf("\ayAuto-resumed navigation to selected mobs")
+                    end
+                    wasNavActiveBeforeStop = false -- Reset the flag
+                    autoResumeTime = 0
+                else
+                    wasNavActiveBeforeStop = false -- Reset if no mobs selected
+                    autoResumeTime = 0
                 end
-                navActive = true
-                wasNavActiveBeforeStop = false -- Reset the flag
-                -- Capture current position as static reference point
-                referenceX = mq.TLO.Me.X() or 0
-                referenceY = mq.TLO.Me.Y() or 0
-                referenceZ = mq.TLO.Me.Z() or 0
-                -- Show reference circle when navigation starts
-                helpers.showReferenceCircle(referenceX, referenceY, referenceZ, pullRadius)
-                navCoroutine = navigateToTargets(hoodAch, mobCheckboxes, nameMap)
-                printf("\ayAuto-resumed navigation to selected mobs")
-            else
-                wasNavActiveBeforeStop = false -- Reset if no mobs selected
             end
         end
     end
