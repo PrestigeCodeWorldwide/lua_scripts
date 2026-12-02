@@ -157,6 +157,9 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
             -- Update zone ID each iteration in case of zone change
             currentZoneID = mq.TLO.Zone.ID()
 
+            -- If anyone picked up invis mid-combat, drop it again
+            helpers.breakInvisInCombat()
+
             -- If we have an engaged target that's still valid, skip target
             -- selection but keep stick/facing maintained. Don't fight MQ nav
             -- while it is actively moving us.
@@ -2844,6 +2847,10 @@ while Open do
     stopButtonClicked = false -- Reset stop button flag after checking
     intentionalNavStop = false -- Reset scripted stop flag after checking
 
+    -- Always monitor combat visibility, even when navigation is inactive.
+    -- The helper throttles itself to one check per second.
+    helpers.breakInvisInCombat()
+
     -- Update navigation coroutine
     if navCoroutine and coroutine.status(navCoroutine) ~= "dead" then
         local success, err = coroutine.resume(navCoroutine)
@@ -2922,33 +2929,36 @@ while Open do
                 end
 
                 if hasCheckedMobs then
-                    -- Check if group needs invisibility before starting navigation
+                    -- Recheck group invisibility at the moment auto-resume is due.
+                    -- If anyone lost invis during the 5-second pause, cast it again
+                    -- and give the effect time to land before trying to resume.
                     if useInvis and helpers.groupNeedsInvis() then
-                        printf("\ayGroup members need invisibility, casting...")
-                        mq.cmd("/squelch /noparse /docommand /dgza /alt act 231")
-                    end
-
-                    local haveLiveNavTarget = currentNavTarget and currentNavTarget() and
-                        not currentNavTarget.Dead() and (currentNavTarget.ID() or 0) > 0
-                    if navActive and navCoroutine and coroutine.status(navCoroutine) ~= 'dead' and haveLiveNavTarget then
-                        -- Preserve the existing combat/target state and only restart
-                        -- movement. A new coroutine would reset lastStickTime and
-                        -- engagedTarget, then re-nav over the active /stick.
-                        mq.cmdf('/nav id %d log=error', currentNavTarget.ID())
-                        printf('\ayAuto-resumed navigation to \ag%s', currentNavTarget.CleanName() or 'target')
+                        printf("\ayGroup member lost invisibility during pause - recasting before resume...")
+                        helpers.castGroupInvisibility()
+                        autoResumeTime = os.clock() + 1.5
                     else
-                        navActive = true
-                        -- Capture current position as static reference point
-                        referenceX = mq.TLO.Me.X() or 0
-                        referenceY = mq.TLO.Me.Y() or 0
-                        referenceZ = mq.TLO.Me.Z() or 0
-                        -- Show reference circle when navigation starts
-                        helpers.showReferenceCircle(referenceX, referenceY, referenceZ, pullRadius)
-                        navCoroutine = navigateToTargets(hoodAch, mobCheckboxes, nameMap)
-                        printf("\ayAuto-resumed navigation to selected mobs")
+                        local haveLiveNavTarget = currentNavTarget and currentNavTarget() and
+                            not currentNavTarget.Dead() and (currentNavTarget.ID() or 0) > 0
+                        if navActive and navCoroutine and coroutine.status(navCoroutine) ~= 'dead' and haveLiveNavTarget then
+                            -- Preserve the existing combat/target state and only restart
+                            -- movement. A new coroutine would reset lastStickTime and
+                            -- engagedTarget, then re-nav over the active /stick.
+                            mq.cmdf('/nav id %d log=error', currentNavTarget.ID())
+                            printf('\ayAuto-resumed navigation to \ag%s', currentNavTarget.CleanName() or 'target')
+                        else
+                            navActive = true
+                            -- Capture current position as static reference point
+                            referenceX = mq.TLO.Me.X() or 0
+                            referenceY = mq.TLO.Me.Y() or 0
+                            referenceZ = mq.TLO.Me.Z() or 0
+                            -- Show reference circle when navigation starts
+                            helpers.showReferenceCircle(referenceX, referenceY, referenceZ, pullRadius)
+                            navCoroutine = navigateToTargets(hoodAch, mobCheckboxes, nameMap)
+                            printf("\ayAuto-resumed navigation to selected mobs")
+                        end
+                        wasNavActiveBeforeStop = false -- Reset the flag
+                        autoResumeTime = 0
                     end
-                    wasNavActiveBeforeStop = false -- Reset the flag
-                    autoResumeTime = 0
                 else
                     wasNavActiveBeforeStop = false -- Reset if no mobs selected
                     autoResumeTime = 0

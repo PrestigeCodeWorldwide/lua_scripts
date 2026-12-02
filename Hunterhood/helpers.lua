@@ -866,6 +866,28 @@ end
         return true
     end
 
+
+    -- While in combat, periodically check whether anyone picked up invisibility.
+    -- This is independent of navigation state, so it also works when navigation
+    -- is stopped or inactive.
+    local lastCombatInvisCheck = 0
+    function helpers.breakInvisInCombat()
+        local now = os.clock()
+        if (now - lastCombatInvisCheck) < 1 then
+            return false
+        end
+        lastCombatInvisCheck = now
+
+        if not mq.TLO.Me.Combat() or not helpers.anyoneInvisible() then
+            return false
+        end
+
+        printf("\ayInvisible group member detected during combat - dropping invisibility")
+        mq.cmd("/squelch /docommand /dgza /makemevisible")
+        mq.cmd("/squelch /makemevisible")
+        return true
+    end
+
     -- Check if group needs invisibility
     function helpers.groupNeedsInvis()
         -- First check if invis is disabled
