@@ -11,7 +11,7 @@ local burnsUI = require("raidprep.burns")
 local addclickyUI = require("raidprep.addclicky")
 local epicsUI = require("raidprep.epics")
 
-BL.info("RaidPrep v1.871 Started")
+BL.info("RaidPrep v1.90 Started")
 mq.cmd("/plugin boxr load")
 
 local openGUI = true
@@ -64,37 +64,37 @@ mq.bind("/rpepic", function(...)
         BL.info("Classes: bard, shaman, rogue")
         return
     end
-    
+
     local class = cmdArgs[1]:lower()
     local action = cmdArgs[2]:lower()
-    
+
     -- Validate class
     local validClasses = {bard = true, shaman = true, rogue = true}
     if not validClasses[class] then
         BL.info("Invalid class. Use: bard, shaman, or rogue")
         return
     end
-    
+
     -- Validate action
     if action ~= "on" and action ~= "off" then
         BL.info("Invalid action. Use: on or off")
         return
     end
-    
+
     -- Map class names to short names for MQ commands (same as Start/Stop buttons)
     local classShortNames = {
         bard = "BRD",
-        shaman = "SHM", 
+        shaman = "SHM",
         rogue = "ROG"
     }
-    
+
     local shortName = classShortNames[class]
     local state = action == "on" and "1" or "0"
-    
+
     -- Send direct epic toggle command to all toons of specified class (same format as Start/Stop)
     local cmd = string.format("/noparse /dga /if (${Me.Class.ShortName.Equal[%s]}) /rpepic_internal %s %s", shortName, class, state)
     mq.cmd(cmd)
-    
+
     BL.info(string.format("Sent epic %s command to all %ss", action, class))
 end)
 
@@ -104,10 +104,10 @@ mq.bind("/rpepic_internal", function(...)
     if #cmdArgs < 2 then
         return
     end
-    
+
     local class = cmdArgs[1]:lower()
     local state = cmdArgs[2]
-    
+
     -- Call the epics handler function
     if epicsUI.handleRpepicCommand then
         epicsUI.handleRpepicCommand(class, state)
@@ -133,10 +133,10 @@ local function applySettings()
     mq.cmdf("%s usemelee %s", getCWTNBind(), UseMelee and "on" or "off")
     mq.cmdf("%s usecures %s", getCWTNBind(), UseCures and "on" or "off")
     mq.cmdf("%s usesquall %s", getCWTNBind(), UseAEHeals and "on" or "off")
-    
+
     -- Apply addclicky settings
     addclickyUI.applyAddclickySettings(applytoallChecked, AllIncludingSelfBind, AllButSelfBind)
-    
+
     --mq.cmdf("%s byos %s", getCWTNBind(), BYOS and "on" or "off")
 
     if selectedRaidAssist and selectedRaidAssist ~= "Select RA" then
@@ -193,10 +193,10 @@ local function loadSettings()
 
             -- Load addclicky settings
             addclickyUI.loadAddclickySettings(settings)
-            
+
             -- Load epics settings
             epicsUI.loadEpicsSettings(settings)
-            
+
             applySettings()
             forceRefresh = 2 -- <-- trigger the UI to update
             print("Settings loaded successfully")
@@ -235,10 +235,10 @@ local function saveSettings()
         selectedRaidAssist = selectedRaidAssist,
         selectedRaidAssistCaster = selectedRaidAssistCaster
     }
-    
+
     -- Save addclicky settings
     addclickyUI.saveAddclickySettings(settings)
-    
+
     -- Save epics settings
     epicsUI.saveEpicsSettings(settings)
 
@@ -274,6 +274,7 @@ end
 local selectedExpansion = "--Misc Scripts--"
 local expansions = {
     "--Misc Scripts--",
+    "Favors of Fortune",
     "Shattering of Ro",
     "The Outer Brood",
     "Laurion's Song",
@@ -286,6 +287,7 @@ local expansions = {
 
 local expansionScripts = {
     ["--Misc Scripts--"] = { "BannerBack","BoxHUD", "ButtonMaster", "Chaincast", "EpicLaziness", "Eval", "GoldenPickPL", "GuildClicky", "Hemicfam","HunterHUD", "HunterHood", "LEM", "Magellan", "Moblist", "Multihunter", "Offtank", "Rez", "Slayer", "TankBandoSwap", "TCN", "Trophies" },
+    ["Favors of Fortune"] = { "GuilePuzzle" },
     ["Shattering of Ro"] = { "Colossus", "EchoRaid", "EchoGear","Xanaxbar", "Spitetangle", "TheEgg" },
     ["The Outer Brood"] = { "BroodRaid", "ControlRoom", "DockoftheBay", "HHbearer","HPRaid", "LHeartRaid", "SilenceTheCannons", "ToECannons", "ToERitual" },
     ["Laurion's Song"] = { "AK", "FFBandoSwap", "HFRaid", "Moors", "PoMTato", "TFRaid" },
@@ -319,6 +321,9 @@ local scriptTooltips = {
     ["TankBandoSwap"] = "Will auto swap from 2H/DW to 1H/SH based on selected # of xtargets you have",
     ["TCN"] = "Tradeskill Consturction Next",
     ["Trophies"] = "Checks and snitches in /g and /rs if trophies are not on",
+
+    -- Favors of Fortune scripts
+    ["GuilePuzzle"] = "Handles the Guile Rack Puzzle during the Eriak raid",
 
     -- Shattering of Ro scripts
     ["Colossus"] = "Runs toons away from stone emote during the Colossus raid",
@@ -381,7 +386,7 @@ local function drawluaTab()
         imgui.EndCombo()
     end
 
-    
+
     -- Check for selected expansion
     if selectedExpansion and expansionScripts[selectedExpansion] then
         imgui.Separator()
@@ -405,7 +410,7 @@ local function drawluaTab()
                 imgui.Text(scriptTooltips[script] or (script .. " Script"))
                 imgui.EndTooltip()
             end
-            
+
             -- Additional command for GuildClicky - execute /gc show
             if script == "GuildClicky" then
                 imgui.SameLine()
@@ -419,7 +424,7 @@ local function drawluaTab()
                     imgui.EndTooltip()
                 end
             end
-            
+
             -- Rez toggle button
             if script == "Rez" then
                 imgui.SameLine()
@@ -433,7 +438,7 @@ local function drawluaTab()
                 else
                     stateColor = { 1.0, 0.0, 0.0, 1.0 } -- Red for OFF
                 end
-                
+
                 imgui.PushStyleColor(ImGuiCol.Text, unpack(stateColor))
                 if imgui.Button(stateText[buttonState], 50, 18) then
                     RezState = (RezState + 1) % 3
@@ -453,7 +458,7 @@ local function drawluaTab()
                     imgui.EndTooltip()
                 end
             end
-            
+
             -- Additional command for Trophies - execute /lua run trophieson
             if script == "Trophies" then
                 imgui.SameLine()
@@ -474,7 +479,7 @@ local function drawluaTab()
                     imgui.EndTooltip()
                 end
             end
-            
+
             imgui.NextColumn()
 
             -- Column 2: Dannet command Buttons
@@ -540,17 +545,17 @@ local function drawClassTab()
 
     -- Global settings section
     imgui.Columns(1, "##global_section") -- Use single column for Global section
-    
+
     -- Center the "Global" text
     local globalTextWidth = imgui.CalcTextSize("Global")
     local availableWidth = imgui.GetContentRegionAvail()
     local globalTextX = (availableWidth - globalTextWidth) / 2
     imgui.SetCursorPosX(globalTextX)
-    
+
     imgui.PushStyleColor(ImGuiCol.Text, 0.0, 8.85, 0.0, 1.0) -- Lime green text
     imgui.Text("Global")
     imgui.PopStyleColor()
-    
+
     imgui.PushID("Global")
     local rowY = imgui.GetCursorPosY()
     local startX = imgui.GetCursorPosX()
@@ -595,7 +600,7 @@ local function drawClassTab()
     imgui.PushStyleColor(ImGuiCol.Separator, 1.0, 0.84, 0.0, 1.0) -- Gold color
     imgui.Separator()
     imgui.PopStyleColor()
-    
+
     imgui.Columns(2, "##class_abilities_columns")
     imgui.SetColumnWidth(0, 75) -- fixed width for left column
 
@@ -1378,13 +1383,13 @@ local function drawCWTNTab()
     if imgui.Button(dsStateText[dsButtonState]) then
         UseDS = (UseDS + 1) % 3
         if UseDS == 1 then
-            mq.cmd("/multiline ; /dga /blockspell remove me 71723 ; /dga /blockspell remove me 72608 ; /dga /blockspell remove me 71603 ; /dga /blockspell remove me 71401")
+            mq.cmd("/multiline ; /dga /blockspell remove me 71723 ; /dga /blockspell remove me 72608 ; /dga /blockspell remove me 71603 ; /dga /blockspell remove me 71401 ; /dga /blockspell remove me 16588 ; /dga /blockspell remove me 71464 ; /dga /blockspell remove me 72630")
             print("Set DS to ON")
             mq.cmd("/noparse /dga /docommand /${Me.Class.ShortName} UseDS On")
             --mq.cmd("/noparse /dga /docommand /${Me.Class.ShortName} UseVeilDS On")
             mq.cmd("/noparse /dga /docommand /${Me.Class.ShortName} UseSkinDS On")
         elseif UseDS == 2 then
-            mq.cmd("/multiline ; /dga /blockspell add me 71723 ; /dga /blockspell add me 72608 ; /dga /blockspell add me 71603 ; /dga /blockspell add me 71401")
+            mq.cmd("/multiline ; /dga /blockspell add me 71723 ; /dga /blockspell add me 72608 ; /dga /blockspell add me 71603 ; /dga /blockspell add me 71401 ; /dga /blockspell add me 16588 ; /dga /blockspell add me 71464 ; /dga /blockspell add me 72630")
             print("Set DS to OFF")
             mq.cmd("/noparse /dga /docommand /${Me.Class.ShortName} UseDS Off")
             mq.cmd("/noparse /dga /docommand /${Me.Class.ShortName} UseVeilDS Off")
@@ -1430,7 +1435,7 @@ local function drawCWTNTab()
     end
     imgui.SameLine(0, 5)
     imgui.Text("Quick Actions")
-    
+
     if not topSectionCollapsed then
         local topButtons = {
         { label = "BON",  command = "BurnAlways ON",  tooltip = "BurnAlways ON" },
