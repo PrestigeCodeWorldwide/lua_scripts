@@ -46,7 +46,7 @@ local lastNonGuildCount = 0 -- Track previous count to detect changes
 local panicTriggered = false -- Track if panic has been triggered this session
 local panicCoroutine = nil -- Coroutine for panic invisibility logic
 
-BL.info('HunterHood v2.44 loaded')
+BL.info('HunterHood v2.45 loaded')
 -- Play startup sound
 --helpers.playSound("hood.wav")
 -- Reset pull radius on script startup
@@ -2847,9 +2847,13 @@ while Open do
     stopButtonClicked = false -- Reset stop button flag after checking
     intentionalNavStop = false -- Reset scripted stop flag after checking
 
-    -- Always monitor combat visibility, even when navigation is inactive.
-    -- The helper throttles itself to one check per second.
-    helpers.breakInvisInCombat()
+    -- Monitor combat visibility only while HunterHood automation is running.
+    -- Nav itself can go inactive during a fight, so this can't key off
+    -- Navigation.Active(); it must key off the script's Start state. When the
+    -- hood is idle, leave invisibility alone.
+    if navActive then
+        helpers.breakInvisInCombat()
+    end
 
     -- Update navigation coroutine
     if navCoroutine and coroutine.status(navCoroutine) ~= "dead" then
