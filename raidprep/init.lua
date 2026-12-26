@@ -11,7 +11,7 @@ local burnsUI = require("raidprep.burns")
 local addclickyUI = require("raidprep.addclicky")
 local epicsUI = require("raidprep.epics")
 
-BL.info("RaidPrep v1.90 Started")
+BL.info("RaidPrep v1.92 Started")
 mq.cmd("/plugin boxr load")
 
 local openGUI = true
@@ -47,6 +47,8 @@ local settingsFile = scriptDir .. "raidprep_settings.lua"
 local forceRefresh = 0
 local isWindowMinimized = false
 local windowHeight = 600 -- default height, will be adjusted when window is restored
+local windowCollapsed = false -- Track ImGui window collapse (minimize) state
+local collapseRequested = nil -- nil|true|false, one-shot request for /raidprep toggle
 local topSectionCollapsed = false -- Track if top section is collapsed
 local quickActionsStateLoaded = false -- Track if we've loaded the state from file
 
@@ -55,6 +57,352 @@ local Global_DIS = false
 local Global_ILS = false
 local Global_DCK = false
 local Global_FEI = false
+
+-- CWTN state sharing (actors) for hover tooltips.
+-- Reads live CWTN TLO values (not raidprep UI defaults) and shares them with other
+-- raidprep instances on the actor network so tooltips can show per-character values.
+local CWTN_STATE_ACTOR = 'raidprep_cwtn_state'
+local cwtnPeerStates = {} -- [name] = { name, class, ts, values = { [key]=value } }
+local cwtnStateActor = nil
+local lastCwtnStateAnnounce = 0
+local lastCwtnStateCleanup = 0
+
+local function readCWTNTlo(member)
+    local ok, value = pcall(function()
+        local tlo = mq.TLO.CWTN
+        if not tlo then return nil end
+        local memberObj = tlo[member]
+        if memberObj == nil then return nil end
+        -- MQ TLO members may be callable userdata (not Lua functions). Try calling first.
+        local callOk, v = pcall(function() return memberObj() end)
+        if not callOk then
+            -- Fall back to direct value/property access.
+            v = memberObj
+        end
+        if v == nil then return nil end
+        if type(v) == 'string' and v == '' then return nil end
+        -- Convert MQ userdata-like values to Lua primitives when possible.
+        local tv = type(v)
+        if tv == 'number' or tv == 'string' or tv == 'boolean' then return v end
+        -- Some TLO results stringify nicely but aren't primitives.
+        local sOk, s = pcall(tostring, v)
+        if sOk and s ~= nil and s ~= '' and s ~= 'NULL' and s ~= 'nil' then
+            -- Prefer numeric strings as numbers for cleaner display.
+            local n = tonumber(s)
+            if n ~= nil and s:match('^%-?%d+%.?%d*$') then return n end
+            return s
+        end
+        return nil
+    end)
+    if ok then return value end
+    return nil
+end
+
+local function normalizeCWTNValue(v)
+    if v == nil then return nil end
+    local tv = type(v)
+    if tv == 'number' or tv == 'boolean' then return v end
+    if tv == 'string' then
+        if v == '' or v == 'NULL' or v == 'null' or v == 'nil' then return nil end
+        local n = tonumber(v)
+        if n ~= nil and v:match('^%-?%d+%.?%d*$') then return n end
+        return v
+    end
+    -- MQ userdata: tostring often yields the useful value.
+    local ok, s = pcall(tostring, v)
+    if not ok or s == nil then return nil end
+    if s == '' or s == 'NULL' or s == 'null' or s == 'nil' then return nil end
+    local n = tonumber(s)
+    if n ~= nil and s:match('^%-?%d+%.?%d*$') then return n end
+    if s == 'TRUE' or s == 'ON' then return true end
+    if s == 'FALSE' or s == 'OFF' then return false end
+    return s
+end
+
+local function formatCWTNValue(v)
+    local nv = normalizeCWTNValue(v)
+    if nv == nil then return 'n/a' end
+    if type(nv) == 'boolean' then return nv and 'on' or 'off' end
+    return tostring(nv)
+end
+
+-- Add new tooltip fields here. `key` is the display/storage key.
+-- `read` should return a primitive/string/nil. Uses explicit member access (no dynamic indexing)
+-- because MQ TLO userdata may not support Lua string indexing for member names.
+-- Easy to extend later: add one entry + one drawCWTNPeerTooltip() call in the UI.
+local CWTN_TOOLTIP_FIELDS = {
+    {
+        key = 'AutoAssistAt', label = 'AutoAssistAt',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('AutoAssistAt'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.AutoAssistAt() end); if ok and r ~= nil then return r end
+            ok, r = pcall(function() return t.AutoAssistAt end); if ok and r ~= nil then local c,v2=pcall(function() return r() end); if c and v2~=nil then return v2 end end
+            return nil
+        end,
+    },
+    {
+        key = 'CampRadius', label = 'CampRadius',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('CampRadius'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.CampRadius() end); if ok and r ~= nil then return r end
+            return nil
+        end,
+    },
+    {
+        key = 'ChaseDistance', label = 'ChaseDistance',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('ChaseDistance'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.ChaseDistance() end); if ok and r ~= nil then return r end
+            return nil
+        end,
+    },
+    {
+        key = 'AoECount', label = 'AoECount',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('AoECount'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.AoECount() end); if ok and r ~= nil then return r end
+            return nil
+        end,
+    },
+    {
+        key = 'BurnCount', label = 'BurnCount',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('BurnCount'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.BurnCount() end); if ok and r ~= nil then return r end
+            return nil
+        end,
+    },
+    {
+        key = 'StickHow', label = 'StickHow',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('StickHow'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.StickHow() end); if ok and r ~= nil then return r end
+            return nil
+        end,
+    },
+    {
+        key = 'RaidMode', label = 'RaidMode',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('RaidMode'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.RaidMode() end); if ok and r ~= nil then return r end
+            return nil
+        end,
+    },
+    {
+        key = 'UseCures', label = 'UseCures',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('UseCures'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.UseCures() end); if ok and r ~= nil then return r end
+            ok, r = pcall(function() return t.Cures() end); if ok and r ~= nil then return r end
+            return nil
+        end,
+    },
+    {
+        key = 'UseAlliance', label = 'UseAlliance',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('UseAlliance'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.UseAlliance() end); if ok and r ~= nil then return r end
+            ok, r = pcall(function() return t.Alliance() end); if ok and r ~= nil then return r end
+            return nil
+        end,
+    },
+    {
+        key = 'UseMelee', label = 'UseMelee',
+        read = function()
+            local t = mq.TLO.CWTN; if not t then return nil end
+            local v = readCWTNTlo('UseMelee'); if v ~= nil then return v end
+            local ok, r = pcall(function() return t.UseMelee() end); if ok and r ~= nil then return r end
+            ok, r = pcall(function() return t.Melee() end); if ok and r ~= nil then return r end
+            return nil
+        end,
+    },
+}
+
+local function readCWTNTloField(field)
+    if type(field.read) == 'function' then
+        local ok, result = pcall(field.read)
+        if ok then return result end
+        return nil
+    end
+    local key = field.tlo or field.key
+    if type(key) == 'table' then key = key[1] end
+    if type(key) ~= 'string' then return nil end
+    return readCWTNTlo(key)
+end
+
+local function getLocalCWTNStateValues()
+    local values = {}
+    for _, field in ipairs(CWTN_TOOLTIP_FIELDS) do
+        -- Send plain strings: actor message serialization drops boolean false (and nil),
+        -- which made "off" values arrive as n/a on peers.
+        values[field.key] = formatCWTNValue(readCWTNTloField(field))
+    end
+    return values
+end
+
+local function announceCWTNState()
+    if not cwtnStateActor then return end
+    local myName = mq.TLO.Me.CleanName() or 'Unknown'
+    local myClass = mq.TLO.Me.Class.ShortName() or 'UNK'
+    local payload = {
+        id = 'cwtn_state',
+        from = myName,
+        class = myClass,
+        ts = os.time(),
+        values = getLocalCWTNStateValues(),
+    }
+    cwtnPeerStates[myName] = payload
+    pcall(function()
+        cwtnStateActor:send({ mailbox = CWTN_STATE_ACTOR, script = 'raidprep' }, payload)
+    end)
+end
+
+local function requestCWTNState()
+    if not cwtnStateActor then return end
+    local myName = mq.TLO.Me.CleanName() or 'Unknown'
+    pcall(function()
+        cwtnStateActor:send({ mailbox = CWTN_STATE_ACTOR, script = 'raidprep' }, {
+            id = 'cwtn_state_request',
+            from = myName,
+        })
+    end)
+end
+
+local function handleCWTNStateMessage(message)
+    local ok, err = pcall(function()
+        local content = message()
+        if type(content) ~= 'table' then return end
+        local msgId = content.id
+        local from = content.from
+        if not msgId or not from then return end
+        if from == (mq.TLO.Me.CleanName() or '') then return end
+
+        if msgId == 'cwtn_state' then
+            cwtnPeerStates[from] = {
+                name = from,
+                class = content.class or 'UNK',
+                ts = tonumber(content.ts) or os.time(),
+                values = type(content.values) == 'table' and content.values or {},
+            }
+        elseif msgId == 'cwtn_state_request' then
+            -- Reply with our current state so new/joining clients populate quickly.
+            announceCWTNState()
+        end
+    end)
+    if not ok then
+        print('[RaidPrep] CWTN state actor error: ' .. tostring(err))
+    end
+end
+
+local function cleanupCWTNPeerStates()
+    local now = os.time()
+    for name, state in pairs(cwtnPeerStates) do
+        local ts = tonumber(state.ts) or 0
+        if (now - ts) > 30 then
+            cwtnPeerStates[name] = nil
+        end
+    end
+end
+
+local function sortedPeerNames()
+    local names = {}
+    for name, _ in pairs(cwtnPeerStates) do
+        table.insert(names, name)
+    end
+    table.sort(names, function(a, b) return tostring(a):lower() < tostring(b):lower() end)
+    return names
+end
+
+local function getCWTNFieldDef(fieldKey)
+    for _, field in ipairs(CWTN_TOOLTIP_FIELDS) do
+        if field.key == fieldKey then return field end
+    end
+    return { key = fieldKey, tlo = fieldKey }
+end
+
+local function drawCWTNValueText(v)
+    local nv = normalizeCWTNValue(v)
+    local isOff = (nv == false) or (type(nv) == 'string' and nv:lower() == 'off')
+    if isOff then
+        imgui.PushStyleColor(ImGuiCol.Text, 1.0, 0.2, 0.2, 1.0) -- Red for off
+    else
+        imgui.PushStyleColor(ImGuiCol.Text, 0.0, 1.0, 0.0, 1.0) -- Green otherwise
+    end
+    imgui.Text(formatCWTNValue(v))
+    imgui.PopStyleColor()
+end
+
+local function drawCWTNPeerTooltip(fieldKey, label)
+    if not imgui.IsItemHovered() then return end
+    local ok = pcall(function()
+        imgui.BeginTooltip()
+        imgui.Text(label or fieldKey)
+        imgui.Separator()
+
+        local fieldDef = getCWTNFieldDef(fieldKey)
+        local myName = mq.TLO.Me.CleanName() or 'Unknown'
+        local myValue = readCWTNTloField(fieldDef)
+        -- Prefer the last announced local snapshot when available (same source peers see).
+        local myState = cwtnPeerStates[myName]
+        if myState and myState.values and myState.values[fieldKey] ~= nil then
+            myValue = myState.values[fieldKey]
+        end
+
+        drawCWTNValueText(myValue)
+        imgui.SameLine()
+        imgui.Text(string.format('%s (%s) [you]', myName, tostring(mq.TLO.Me.Class.ShortName() or 'UNK')))
+
+        local names = sortedPeerNames()
+        local peerCount = 0
+        for _, name in ipairs(names) do
+            if name ~= myName then
+                local st = cwtnPeerStates[name]
+                local v = st and st.values and st.values[fieldKey] or nil
+                drawCWTNValueText(v)
+                imgui.SameLine()
+                imgui.Text(string.format('%s (%s)', name, tostring(st.class or 'UNK')))
+                peerCount = peerCount + 1
+            end
+        end
+
+        if peerCount == 0 then
+            imgui.Separator()
+            imgui.TextDisabled('No other raidprep peers reporting.')
+        end
+        imgui.EndTooltip()
+    end)
+    if not ok then
+        -- Tooltip rendering should never break the UI.
+    end
+end
+
+-- Register the CWTN-state actor mailbox (separate from buffactors).
+local function initCWTNStateActor()
+    if cwtnStateActor then return true end
+    local ok, actorOrErr = pcall(function()
+        return ActorsLib.register(CWTN_STATE_ACTOR, handleCWTNStateMessage)
+    end)
+    if ok and actorOrErr then
+        cwtnStateActor = actorOrErr
+        announceCWTNState()
+        requestCWTNState()
+        print('[RaidPrep] CWTN state actor registered (' .. CWTN_STATE_ACTOR .. ')')
+        return true
+    end
+    print('[RaidPrep] WARNING: Failed to register CWTN state actor: ' .. tostring(actorOrErr))
+    return false
+end
+
+initCWTNStateActor()
 
 -- Bind /rpepic command
 mq.bind("/rpepic", function(...)
@@ -111,6 +459,24 @@ mq.bind("/rpepic_internal", function(...)
     -- Call the epics handler function
     if epicsUI.handleRpepicCommand then
         epicsUI.handleRpepicCommand(class, state)
+    end
+end)
+
+-- Minimize/maximize the RaidPrep window (same as the title bar collapse arrow).
+mq.bind('/raidprep', function(...)
+    local args = { ... }
+    local action = tostring(args[1] or 'toggle'):lower()
+
+    if action == 'toggle' then
+        collapseRequested = not windowCollapsed
+    elseif action == 'min' or action == 'minimize' or action == 'collapse' then
+        collapseRequested = true
+    elseif action == 'max' or action == 'maximize' or action == 'expand' or action == 'open' then
+        collapseRequested = false
+    elseif action == 'help' then
+        print('Usage: /raidprep [toggle|minimize|maximize]')
+    else
+        print('Usage: /raidprep [toggle|minimize|maximize]')
     end
 end)
 
@@ -788,6 +1154,7 @@ local function drawCWTNTab()
     imgui.PopStyleColor()
     imgui.SameLine()
     imgui.Text("AutoAssistAt")
+    drawCWTNPeerTooltip('AutoAssistAt', 'AutoAssistAt')
 
     -- CampRadius
     imgui.PushStyleColor(ImGuiCol.Text, 0.0, 1.0, 0.0, 1.0) -- Green color for number
@@ -798,6 +1165,7 @@ local function drawCWTNTab()
     imgui.PopStyleColor()
     imgui.SameLine()
     imgui.Text("CampRadius(All)")
+    drawCWTNPeerTooltip('CampRadius', 'CampRadius')
 
     -- CampRadius for casters
     imgui.PushStyleColor(ImGuiCol.Text, 0.0, 1.0, 0.0, 1.0) -- Green color for number
@@ -817,6 +1185,7 @@ local function drawCWTNTab()
     imgui.PopStyleColor()
     imgui.SameLine()
     imgui.Text("CampRadius(Caster)")
+    drawCWTNPeerTooltip('CampRadius', 'CampRadius')
 
     -- ChaseDistance
     imgui.PushStyleColor(ImGuiCol.Text, 0.0, 1.0, 0.0, 1.0) -- Green color for number
@@ -827,6 +1196,7 @@ local function drawCWTNTab()
     imgui.PopStyleColor()
     imgui.SameLine()
     imgui.Text("ChaseDistance")
+    drawCWTNPeerTooltip('ChaseDistance', 'ChaseDistance')
 
     -- AoECount
     imgui.PushStyleColor(ImGuiCol.Text, 0.0, 1.0, 0.0, 1.0) -- Green color for number
@@ -837,6 +1207,7 @@ local function drawCWTNTab()
     imgui.PopStyleColor()
     imgui.SameLine()
     imgui.Text("AoECount")
+    drawCWTNPeerTooltip('AoECount', 'AoECount')
 
     -- BurnCount
     imgui.PushStyleColor(ImGuiCol.Text, 0.0, 1.0, 0.0, 1.0) -- Green color for number
@@ -847,6 +1218,7 @@ local function drawCWTNTab()
     imgui.PopStyleColor()
     imgui.SameLine()
     imgui.Text("BurnCount")
+    drawCWTNPeerTooltip('BurnCount', 'BurnCount')
 
     -- StickHow combo box with label to the right
     local stickHowOptions = {
@@ -907,10 +1279,12 @@ local function drawCWTNTab()
     imgui.PushStyleColor(ImGuiCol.Text, 1.0, 0.84, 0.0, 1.0) -- Gold color
     imgui.Text("StickHow")
     imgui.PopStyleColor()
+    drawCWTNPeerTooltip('StickHow', 'StickHow')
 
     -- RaidMode toggle
     local prevRaidMode = RaidMode
     RaidMode = imgui.Checkbox("RaidMode", RaidMode)
+    drawCWTNPeerTooltip('RaidMode', 'RaidMode')
     if RaidMode ~= prevRaidMode then
         local toggleCmd = RaidMode and "on" or "off"
         mq.cmdf("%s RaidMode %s", getCWTNBind(), toggleCmd)
@@ -1106,6 +1480,7 @@ local function drawCWTNTab()
     imgui.PushStyleColor(ImGuiCol.Text, 1.0, 0.84, 0.0, 1.0) -- Gold color
     imgui.Text(curesText)
     imgui.PopStyleColor()
+    drawCWTNPeerTooltip('UseCures', 'UseCures')
 
     -- Draw the state text with appropriate color
     imgui.SameLine(0, 0)
@@ -1275,6 +1650,7 @@ local function drawCWTNTab()
     imgui.PushStyleColor(ImGuiCol.Text, 1.0, 0.84, 0.0, 1.0) -- Gold color
     imgui.Text(allianceText)
     imgui.PopStyleColor()
+    drawCWTNPeerTooltip('UseAlliance', 'UseAlliance')
 
     -- Draw the state text with appropriate color
     imgui.SameLine(0, 0)
@@ -1314,6 +1690,7 @@ local function drawCWTNTab()
     imgui.PushStyleColor(ImGuiCol.Text, 1.0, 0.84, 0.0, 1.0) -- Gold color
     imgui.Text(meleeText)
     imgui.PopStyleColor()
+    drawCWTNPeerTooltip('UseMelee', 'UseMelee')
 
     -- Draw the state text with appropriate color
     imgui.SameLine(0, 0)         -- No spacing between text elements
@@ -1557,6 +1934,111 @@ end
 
 
 
+-- Header (title bar) buttons: DanNet controls that affect all other toons.
+-- Drawn between the collapse arrow and the "Raid Prep" title text.
+local function drawHeaderControlButtons()
+    local frameH = imgui.GetFrameHeight()
+    local btnW = 20
+    local btnH = math.max(14, frameH - 4)
+    local gap = 2
+    local totalW = btnW * 4 + gap * 3
+
+    local winX, winY = imgui.GetWindowPos()
+    local winW = imgui.GetWindowWidth()
+    local alignX, padX = 0, 8
+    local ok, styleAlignX, stylePadX = pcall(function()
+        local style = imgui.GetStyle()
+        return (style.WindowTitleAlign and style.WindowTitleAlign.x) or 0,
+               (style.WindowPadding and style.WindowPadding.x) or 8
+    end)
+    if ok then alignX, padX = styleAlignX, stylePadX end
+
+    local titleW = imgui.CalcTextSize('Raid Prep') or 80
+    local arrowX = padX + frameH + 2
+    local titleStartX
+    if alignX > 0.1 then
+        titleStartX = (winW - titleW) * 0.5 -- centered title
+    else
+        titleStartX = arrowX + 6 -- left-aligned title sits right after the arrow
+    end
+
+    local startX
+    if titleStartX - arrowX >= totalW + 4 then
+        startX = arrowX + 2 -- preferred: between arrow and title
+    else
+        startX = winW - frameH - 8 - totalW -- fallback: right side of header
+    end
+    if startX < arrowX then startX = arrowX end
+
+    local y = math.max(1, (frameH - btnH) * 0.5)
+    imgui.SetCursorPos(startX, y)
+
+    -- ImGui clips window contents to the area below the title bar. Temporarily
+    -- replace the clip rect with the header strip so these widgets draw and accept clicks.
+    imgui.PushClipRect(winX, winY, winX + winW, winY + frameH + 4, false)
+
+    local drawList = imgui.GetWindowDrawList()
+
+    local function headerIconButton(id, kind, r, g, b, cmd, tooltip)
+        imgui.PushID(id)
+        local clicked = imgui.InvisibleButton('##icon', btnW, btnH)
+        local minX, minY = imgui.GetItemRectMin()
+        local maxX, maxY = imgui.GetItemRectMax()
+        local cx, cy = (minX + maxX) * 0.5, (minY + maxY) * 0.5
+        local hovered = imgui.IsItemHovered()
+        local active = imgui.IsItemActive()
+
+        local iconCol = imgui.GetColorU32(r, g, b, hovered and 1.0 or 0.85)
+        local bgAlpha = active and 0.55 or (hovered and 0.32 or 0.0)
+        if bgAlpha > 0 then
+            drawList:AddRectFilled(ImVec2(minX, minY), ImVec2(maxX, maxY), imgui.GetColorU32(r, g, b, bgAlpha), 3)
+        end
+        drawList:AddRect(ImVec2(minX + 0.5, minY + 0.5), ImVec2(maxX - 0.5, maxY - 0.5),
+            imgui.GetColorU32(r, g, b, hovered and 0.9 or 0.3), 3, 0, 1.0)
+
+        if kind == 'play' then
+            -- Filled right-pointing triangle
+            drawList:AddTriangleFilled(
+                ImVec2(cx - 3.5, cy - 5), ImVec2(cx - 3.5, cy + 5), ImVec2(cx + 5, cy), iconCol)
+        elseif kind == 'stop' then
+            -- Filled stop square
+            drawList:AddRectFilled(ImVec2(cx - 4.5, cy - 4.5), ImVec2(cx + 4.5, cy + 4.5), iconCol, 1.0)
+        elseif kind == 'min' then
+            -- Minimize dash
+            drawList:AddRectFilled(ImVec2(cx - 5, cy + 1), ImVec2(cx + 5, cy + 3), iconCol)
+        elseif kind == 'max' then
+            -- Maximize outlined window
+            drawList:AddRect(ImVec2(cx - 5, cy - 4.5), ImVec2(cx + 5, cy + 4.5), iconCol, 0, 0, 1.5)
+        end
+
+        if hovered then
+            imgui.BeginTooltip()
+            imgui.Text(tooltip)
+            imgui.EndTooltip()
+        end
+        if clicked then
+            mq.cmd(cmd)
+        end
+        imgui.PopID()
+        imgui.SameLine(0, gap)
+    end
+
+    headerIconButton('rp_header_play', 'play', 0.0, 1.0, 0.2,
+        '/squelch /dge /lua run raidprep',
+        'Start raidprep on other characters (/dge /lua run raidprep)')
+    headerIconButton('rp_header_stop', 'stop', 1.0, 0.2, 0.2,
+        '/squelch /dge /lua stop raidprep',
+        'Stop raidprep on other characters (/dge /lua stop raidprep)')
+    headerIconButton('rp_header_min', 'min', 1.0, 0.84, 0.0,
+        '/squelch /dge /raidprep minimize',
+        'Minimize raidprep on other characters (/dge /raidprep minimize)')
+    headerIconButton('rp_header_max', 'max', 1.0, 0.84, 0.0,
+        '/squelch /dge /raidprep maximize',
+        'Maximize raidprep on other characters (/dge /raidprep maximize)')
+
+    imgui.PopClipRect()
+end
+
 -- Main ImGui draw function
 local function drawGUI()
     if not openGUI then
@@ -1606,8 +2088,14 @@ local function drawGUI()
     imgui.PushStyleVar(ImGuiStyleVar.FrameRounding, 6.0) -- Rounded corners for buttons
 
     -- Create window with default flags to keep the minimize button
+    if collapseRequested ~= nil then
+        imgui.SetNextWindowCollapsed(collapseRequested, ImGuiCond.Always)
+        collapseRequested = nil
+    end
+
     local windowOpen = openGUI
-    if not imgui.Begin("Raid Prep", windowOpen) then
+    local open, draw = imgui.Begin("Raid Prep", windowOpen)
+    if not open then
         -- Window is being closed
         openGUI = false
         imgui.End()
@@ -1623,13 +2111,22 @@ local function drawGUI()
         return
     end
 
+    windowCollapsed = imgui.IsWindowCollapsed()
+    isWindowMinimized = windowCollapsed
+
+    -- Draw header control buttons over the title bar (allow overlap with drag area)
+    local contentX, contentY = imgui.GetCursorPos()
+    imgui.SetItemAllowOverlap()
+    drawHeaderControlButtons()
+    imgui.SetCursorPos(contentX, contentY)
+
     -- Store window height when not minimized
     if not isWindowMinimized then
         windowHeight = imgui.GetWindowHeight()
     end
 
-    -- Only show content if not minimized
-    if not isWindowMinimized then
+    -- Only show content if not minimized/collapsed (header remains visible)
+    if draw and not isWindowMinimized then
         -- Safely handle tabs
         if imgui.BeginTabBar("RaidPrepTabs") then
             -- Lua tab
@@ -1769,11 +2266,21 @@ while true do
         lastAnnounce = now
     end
 
+    -- Every 3 seconds, announce our CWTN TLO state for hover tooltips
+    if now - lastCwtnStateAnnounce >= 3 then
+        if not cwtnStateActor then
+            initCWTNStateActor()
+        end
+        announceCWTNState()
+        lastCwtnStateAnnounce = now
+    end
+
     -- Every 5 seconds, clean up stale entries
     if now - lastCleanup >= 5 then
         if buffUI.cleanupStaleEntries then
             buffUI.cleanupStaleEntries()
         end
+        cleanupCWTNPeerStates()
         lastCleanup = now
     end
 
