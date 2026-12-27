@@ -46,7 +46,7 @@ local lastNonGuildCount = 0 -- Track previous count to detect changes
 local panicTriggered = false -- Track if panic has been triggered this session
 local panicCoroutine = nil -- Coroutine for panic invisibility logic
 
-BL.info('HunterHood v2.45 loaded')
+BL.info('HunterHood v2.47 loaded')
 -- Play startup sound
 --helpers.playSound("hood.wav")
 -- Reset pull radius on script startup
@@ -618,11 +618,9 @@ local showOnlyMissing = false
 local minimize = false
 local showGrind = false
 local onlySpawned = false
-local spawnUp = 0
 local totalDone = ''
-local currentTab = "Hunter"                          -- Track which tab is active
+local currentTab = "Hood"                            -- Active view: "Hood" (default) or "Hunter"
 local hoodWindowSize = { width = 280, height = 355 } -- Saved size for Hood tab
-local lastTab = "Hunter"                             -- Track the last active tab
 
 -- shortening the mq bind for achievements
 local myAch = mq.TLO.Achievement
@@ -1139,35 +1137,6 @@ local function PCList()
 end
 
 local function InfoLine()
-    ImGui.Separator()
-
-    -- Make the icon clickable with black background and no border
-    ImGui.PushStyleColor(ImGuiCol.Button, 0, 0, 0, 1)           -- Black background
-    ImGui.PushStyleColor(ImGuiCol.ButtonHovered, 0, 0, 0, 1)      -- Black background on hover
-    ImGui.PushStyleColor(ImGuiCol.ButtonActive, 0, 0, 0, 1)       -- Black background when pressed
-    ImGui.PushStyleColor(ImGuiCol.Text, 0.690, 0.553, 0.259, 1) -- Original icon color
-    ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 0)           -- No border
-
-    if ImGui.Button('\xee\x9f\xbc##pc_count_info') then
-        mq.cmd("/who pc")
-    end
-
-    -- Handle right-click for / command
-    if ImGui.IsItemClicked(1) then -- Right click (button 1)
-        mq.cmd("/")
-    end
-
-    ImGui.PopStyleVar(1)  -- Pop the border style
-    ImGui.PopStyleColor(4) -- Pop the colors
-
-    if ImGui.IsItemHovered() then
-        ImGui.BeginTooltip()
-        ImGui.Text("Left click for /who PC")
-        ImGui.Text("Right click for /")
-        ImGui.EndTooltip()
-    end
-
-    ImGui.SameLine()
     local pcs = mq.TLO.SpawnCount('pc')() - mq.TLO.SpawnCount('group pc')()
     local nonGuildCount = helpers.checkNonGuildInRange(panicRange)
 
@@ -1201,13 +1170,6 @@ local function InfoLine()
             ImGui.TextColored(0.0, 0.95, 0.0, 1, 'F1')
         end
     end
-    ImGui.SameLine()
-    ImGui.TextDisabled('|')
-    ImGui.SameLine()
-    spawnUp = 0
-    if spawnUp == 0 then ImGui.TextDisabled('\xee\x9f\xb5') end
-    if spawnUp == 1 then ImGui.TextColored(0.973, 0.741, 0.129, 1, '\xee\x9f\xb5') end
-    if spawnUp == 2 then ImGui.TextColored(0.0129, 0.973, 0.129, 1, '\xee\x9f\xb5') end
 end
 
 
@@ -2493,7 +2455,7 @@ local function renderHoodTab()
 end
 
 -- Hood status readouts (PC count, invis flags, nav distance). Drawn beside the
--- Hood tab in normal mode, and at the top of the window in compact mode. The
+-- H button in normal mode, and at the top of the window in compact mode. The
 -- clickable /who icon is intentionally omitted.
 local function drawHoodStatusCompact()
     local pcs = mq.TLO.SpawnCount('pc')() - mq.TLO.SpawnCount('group pc')()
@@ -2665,7 +2627,7 @@ local function HunterHUD()
         if hoodControlsCollapsed and currentTab == "Hood" then
             -- Compact Hood mode: no tab buttons at all. Only the status
             -- readouts and the Hood mob list remain. The > arrow in the list
-            -- header restores the tabs.
+            -- header restores the H button and toolbar.
             drawHoodStatusCompact()
 
             -- Start/stop circle pinned to the far right of the compact top row
@@ -2677,63 +2639,51 @@ local function HunterHUD()
             ImGui.Separator()
             drawHoodTabContents()
         else
-            local hoodTabRightX, hoodTabTopY = nil, nil
+            ImGui.PushStyleColor(ImGuiCol.Text, 0.973, 0.741, 0.129, 1)   -- orange text
+            ImGui.PushStyleColor(ImGuiCol.Border, 0.973, 0.741, 0.129, 1) -- orange border
+            ImGui.PushStyleColor(ImGuiCol.BorderShadow, 0, 0, 0, 0)       -- clean border (no shadow)
 
-            if ImGui.BeginTabBar("HunterHUDTabs") then
-                ImGui.PushStyleColor(ImGuiCol.Tab, 0, 0, 0, 1)              -- inactive tab bg
-                ImGui.PushStyleColor(ImGuiCol.TabActive, 0, 0, 0, 1)        -- active tab bg
-                ImGui.PushStyleColor(ImGuiCol.TabHovered, 0.1, 0.1, 0.1, 1) -- hovered tab bg
-                ImGui.PushStyleColor(ImGuiCol.TabUnfocused, 0, 0, 0, 1)
-                ImGui.PushStyleColor(ImGuiCol.TabUnfocusedActive, 0, 0, 0, 1)
-                ImGui.PushStyleColor(ImGuiCol.Text, 0.973, 0.741, 0.129, 1)   -- orange text
-                ImGui.PushStyleColor(ImGuiCol.Border, 0.973, 0.741, 0.129, 1) -- orange border
-                ImGui.PushStyleColor(ImGuiCol.BorderShadow, 0, 0, 0, 0)       -- clean border (no shadow)
+            -- ensure borders are visible
+            ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 1.5)
 
-                -- ensure borders are visible
-                ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 1.5)
-
-                -- Hunter tab
-                if ImGui.BeginTabItem("Hunter") then
-                    lastTab = currentTab
-                    currentTab = "Hunter"
-                    RenderTitle()
-                    if curHunterAch.ID then
-                        RenderHunter()
-                    end
-                    InfoLine()
-                    ImGui.EndTabItem()
-                end
-
-                -- Hood tab
-                if ImGui.BeginTabItem("Hood") then
-                    -- Remember the tab button's rect so status can sit beside it
-                    hoodTabRightX = select(1, ImGui.GetItemRectMax())
-                    hoodTabTopY = select(2, ImGui.GetItemRectMin())
-
-                    -- Add right-click context menu for the Hood tab
-                    if ImGui.BeginPopupContextItem('hood_tab_popup') then
-                        hoodPopupmenu()
-                    end
-
-                    lastTab = currentTab
-                    currentTab = "Hood"
-
-                    drawHoodTabContents()
-                    ImGui.EndTabItem()
-                end
-
-                -- Status readouts live beside the Hood tab in non-compact mode;
-                -- they were removed from the tab body.
-                if currentTab == "Hood" and hoodTabRightX then
-                    ImGui.SetCursorScreenPos(hoodTabRightX + 12, hoodTabTopY + 3)
-                    drawHoodStatusCompact()
-                end
-
-                ImGui.PopStyleVar(1)
-                ImGui.PopStyleColor(8)
-
-                ImGui.EndTabBar()
+            -- "H" button: toggles between the Hood and Hunter views
+            ImGui.AlignTextToFramePadding() -- line the status text up with the button
+            ImGui.PushStyleColor(ImGuiCol.Button, 0, 0, 0, 1)
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, 0.1, 0.1, 0.1, 1)
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, 0.2, 0.2, 0.2, 1)
+            if ImGui.Button("H##toggle_view", 22, 0) then
+                currentTab = (currentTab == "Hood") and "Hunter" or "Hood"
             end
+            ImGui.PopStyleColor(3)
+
+            if ImGui.IsItemHovered() then
+                ImGui.SetTooltip("Toggle between Hunter and Hood")
+            end
+
+            -- Right-click menu (previously on the Hood tab)
+            if ImGui.BeginPopupContextItem('hood_tab_popup') then
+                hoodPopupmenu()
+            end
+
+            if currentTab == "Hood" then
+                -- Status readouts share the header row with the H button
+                ImGui.SameLine(0, 8)
+                drawHoodStatusCompact()
+                ImGui.Separator()
+                drawHoodTabContents()
+            else
+                -- Status readouts share the header row with the H button
+                ImGui.SameLine(0, 8)
+                InfoLine()
+                ImGui.Separator()
+                RenderTitle()
+                if curHunterAch.ID then
+                    RenderHunter()
+                end
+            end
+
+            ImGui.PopStyleVar(1)
+            ImGui.PopStyleColor(3)
         end
 
         ImGui.End()
