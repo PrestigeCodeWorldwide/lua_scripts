@@ -194,18 +194,18 @@ local function new(myAch)
     end
 
     -- Check if a spawn is within a certain Z-axis distance from the reference point
-    -- @param spawnID number - The ID of the spawn to check
+    -- @param spawnOrID number|spawn - Spawn ID or an already-resolved spawn TLO
     -- @param maxZDistance number - Maximum allowed Z-axis distance
     -- @param minZDistance number - Minimum allowed Z-axis distance (optional, defaults to 0)
     -- @param refZ number - Reference Z coordinate (optional, uses current player Z if not provided)
     -- @return boolean - True if within Z distance range, false otherwise
     -- @return number - The actual Z distance (spawnZ - refZ)
-    function helpers.checkZDistance(spawnID, maxZDistance, minZDistance, refZ)
+    function helpers.checkZDistance(spawnOrID, maxZDistance, minZDistance, refZ)
         minZDistance = minZDistance or 0 -- Default to 0 for backward compatibility
         refZ = refZ or (mq.TLO.Me.Z() or 0) -- Use provided refZ or current position
 
-        local spawn = mq.TLO.Spawn(spawnID)
-        if not spawn or not spawn.ID() or spawn.ID() == 0 then
+        local spawn = type(spawnOrID) == 'number' and mq.TLO.Spawn(spawnOrID) or spawnOrID
+        if not spawn or not spawn() or not spawn.ID() or spawn.ID() == 0 then
             return false, 0
         end
 
@@ -218,13 +218,13 @@ local function new(myAch)
     end
 
     -- Calculate 2D distance from a reference point to a spawn (for map comparison)
-    -- @param spawnID number - The ID of the spawn to check
+    -- @param spawnOrID number|spawn - Spawn ID or an already-resolved spawn TLO
     -- @param refX number - Reference X coordinate
     -- @param refY number - Reference Y coordinate
     -- @return number - The 2D distance from reference point to spawn
-    function helpers.distanceFromReference2D(spawnID, refX, refY)
-        local spawn = mq.TLO.Spawn(spawnID)
-        if not spawn or not spawn.ID() or spawn.ID() == 0 then
+    function helpers.distanceFromReference2D(spawnOrID, refX, refY)
+        local spawn = type(spawnOrID) == 'number' and mq.TLO.Spawn(spawnOrID) or spawnOrID
+        if not spawn or not spawn() or not spawn.ID() or spawn.ID() == 0 then
             return math.huge
         end
 
@@ -409,9 +409,13 @@ end
             helpers.spawnMatchCache = cache
         end
 
+        -- Matched spawns are re-validated (alive/ID/distance) by callers, so a
+        -- slightly longer TTL is safe and reduces repeated full-zone scans when
+        -- many custom patterns are checked.
+        local MATCH_CACHE_TTL = 250 -- ms
         local key = tostring(zoneID) .. '\1' .. needle
         local cached = cache[key]
-        if cached and (now - cached.time) < 250 then
+        if cached and (now - cached.time) < MATCH_CACHE_TTL then
             return cached.spawns
         end
 
@@ -736,6 +740,15 @@ end
         return nil, nil
     end
 
+    -- Short-lived cache for path checks. Navigation.PathLength is by far the
+    -- most expensive per-candidate check in target selection, and the same
+    -- spawns get re-evaluated on consecutive frames while looking for a mob.
+    -- Kept separate from helpers.pathCache (used by findNearestSpawnWithPathing).
+    local NAV_PATH_CACHE_TTL = 2 -- seconds
+    local navPathCache = {}
+    local navPathCacheZone = nil
+    local navPathCacheSize = 0
+
     -- Simple path validation using PathLength
     -- @param spawn table - The spawn to check
     -- @return boolean - True if spawn has valid path, false otherwise
@@ -744,14 +757,40 @@ end
             return false
         end
 
-        local pathLength = mq.TLO.Navigation.PathLength("id " .. spawn.ID())()
-        local hasPath = pathLength and pathLength > 0
+        local id = spawn.ID()
+        if not id or id <= 0 then return false end
 
-        -- printf("DEBUG: Spawn '%s' (ID: %d) -> PathLength: %s, HasPath: %s",
-        --     spawn.CleanName() or "unknown",
-        --     spawn.ID(),
-        --     pathLength and tostring(pathLength) or "nil",
-        --     hasPath and "YES" or "NO")
+        -- Spawn IDs can be reused across zones, so drop the cache on zone change.
+        local zoneID = mq.TLO.Zone.ID()
+        if zoneID ~= navPathCacheZone then
+            navPathCache = {}
+            navPathCacheZone = zoneID
+            navPathCacheSize = 0
+        end
+
+        local now = os.clock()
+        local cached = navPathCache[id]
+        if cached and (now - cached.time) < NAV_PATH_CACHE_TTL then
+            return cached.valid
+        end
+
+        local pathLength = mq.TLO.Navigation.PathLength("id " .. id)()
+        local hasPath = (pathLength and pathLength > 0) or false
+        navPathCache[id] = { time = now, valid = hasPath }
+        navPathCacheSize = navPathCacheSize + 1
+
+        if navPathCacheSize > 512 then
+            for k, entry in pairs(navPathCache) do
+                if (now - entry.time) >= NAV_PATH_CACHE_TTL then
+                    navPathCache[k] = nil
+                    navPathCacheSize = navPathCacheSize - 1
+                end
+            end
+            if navPathCacheSize > 512 then
+                navPathCache = {}
+                navPathCacheSize = 0
+            end
+        end
 
         return hasPath
     end

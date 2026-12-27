@@ -235,8 +235,10 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                     end
 
                     if #checkedMobs > 0 then
-                    -- First collect all valid candidates within reference point range
-                    local validCandidates = {}
+                    -- First collect all candidates within reference point range using
+                    -- cheap checks only. Pathfinding is deferred until we know which
+                    -- candidates are actually closest to the player.
+                    local candidates = {}
                     local seenCandidates = {}
                     local totalChecked = 0
 
@@ -251,17 +253,19 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                         end
 
                         if distanceSettingsEnabled then
-                            local refDistance2D = helpers.distanceFromReference2D(candidateID, referenceX, referenceY)
+                            local refDistance2D = helpers.distanceFromReference2D(candidateSpawn, referenceX, referenceY)
                             if refDistance2D > pullRadius then return end
 
-                            local zInRange = helpers.checkZDistance(candidateID, zHighValue, zLowValue, referenceZ)
+                            local zInRange = helpers.checkZDistance(candidateSpawn, zHighValue, zLowValue, referenceZ)
                             if not zInRange then return end
                         end
 
-                        if not helpers.hasValidPath(candidateSpawn) then return end
-
                         seenCandidates[candidateID] = true
-                        table.insert(validCandidates, { spawn = candidateSpawn, isNamed = isNamedCandidate })
+                        table.insert(candidates, {
+                            spawn = candidateSpawn,
+                            isNamed = isNamedCandidate,
+                            playerDistance = candidateSpawn.Distance3D() or math.huge,
+                        })
                     end
 
                     -- Collect all valid spawns (both named and placeholders) within reference range
@@ -273,7 +277,7 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                             totalChecked = totalChecked + #matches
 
                             -- Guard against very broad patterns (for example "a")
-                            -- turning into hundreds of path checks per tick. Keep
+                            -- turning into hundreds of candidates per tick. Keep
                             -- the nearest matches, which is what selection uses.
                             local matchCount = #matches
                             if matchCount > customMatchCandidateLimit then
@@ -307,47 +311,40 @@ local function navigateToTargets(hoodAch, mobCheckboxes, nameMap)
                         end
                     end
 
-                    -- Now select the closest spawn to PLAYER from the valid candidates
-                    if prioritizeNamedMobs then
-                        -- First try to find closest named mob
-                        local closestNamedSpawn = nil
-                        local closestNamedDistance = math.huge
+                    -- Sort by distance to PLAYER and check paths in that order,
+                    -- stopping at the first pathable spawn. This picks the same
+                    -- target as checking paths for every candidate first, without
+                    -- paying for PathLength on all the farther ones.
+                    local namedCandidates = {}
+                    local phCandidates = {}
+                    for _, candidate in ipairs(candidates) do
+                        if candidate.isNamed then
+                            table.insert(namedCandidates, candidate)
+                        else
+                            table.insert(phCandidates, candidate)
+                        end
+                    end
 
-                        for _, candidate in ipairs(validCandidates) do
-                            if candidate.isNamed then
-                                local playerDistance = candidate.spawn.Distance3D() or math.huge
-                                if playerDistance < closestNamedDistance then
-                                    closestNamedDistance = playerDistance
-                                    closestNamedSpawn = candidate.spawn
-                                end
+                    local function closestWithPath(list)
+                        table.sort(list, function(a, b)
+                            return a.playerDistance < b.playerDistance
+                        end)
+                        for _, candidate in ipairs(list) do
+                            if helpers.hasValidPath(candidate.spawn) then
+                                return candidate.spawn
                             end
                         end
+                        return nil
+                    end
 
-                        closestSpawn = closestNamedSpawn
-
-                        -- If no named found, find closest placeholder
+                    if prioritizeNamedMobs then
+                        -- Named mobs take priority over placeholders, then closest wins
+                        closestSpawn = closestWithPath(namedCandidates)
                         if not closestSpawn then
-                            local closestPHDistance = math.huge
-                            for _, candidate in ipairs(validCandidates) do
-                                if not candidate.isNamed then
-                                    local playerDistance = candidate.spawn.Distance3D() or math.huge
-                                    if playerDistance < closestPHDistance then
-                                        closestPHDistance = playerDistance
-                                        closestSpawn = candidate.spawn
-                                    end
-                                end
-                            end
+                            closestSpawn = closestWithPath(phCandidates)
                         end
                     else
-                        -- Find closest spawn to player regardless of type
-                        local closestPlayerDistance = math.huge
-                        for _, candidate in ipairs(validCandidates) do
-                            local playerDistance = candidate.spawn.Distance3D() or math.huge
-                            if playerDistance < closestPlayerDistance then
-                                closestPlayerDistance = playerDistance
-                                closestSpawn = candidate.spawn
-                            end
-                        end
+                        closestSpawn = closestWithPath(candidates)
                     end
 
                         if closestSpawn and (not engagedTarget or not mq.TLO.Me.Combat()) then
