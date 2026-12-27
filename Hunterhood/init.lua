@@ -12,7 +12,20 @@ local zone_lists = zoneData.zone_lists
 local combo_items = zoneData.combo_items
 local getZoneDisplayName = zoneData.getZoneDisplayName
 local myAch = mq.TLO.Achievement
-local helpers = require("Hunterhood.helpers").new(myAch) -- Pass myAch to helpers
+-- Reload helpers on script restart so guild-cache resolution is always current
+package.loaded['Hunterhood.helpers'] = nil
+local helpersModule = require("Hunterhood.helpers")
+local helpers = helpersModule.new(myAch) -- Pass myAch to helpers
+local resolveGuild = helpersModule.resolveGuild or function(spawn)
+    local guild = spawn and spawn.Guild and spawn.Guild()
+    if type(guild) == 'string' then
+        local normalized = guild:lower():gsub('[^%a]', '')
+        if normalized ~= '' and normalized ~= 'unknown' and normalized ~= 'unknownguild' then
+            return guild
+        end
+    end
+    return nil
+end
 local navCoroutine = nil
 local navActive = false
 local showOptionsWindow = false -- New options window state
@@ -46,7 +59,7 @@ local lastNonGuildCount = 0 -- Track previous count to detect changes
 local panicTriggered = false -- Track if panic has been triggered this session
 local panicCoroutine = nil -- Coroutine for panic invisibility logic
 
-BL.info('HunterHood v2.50 loaded')
+BL.info('HunterHood v2.52 loaded')
 -- Play startup sound
 --helpers.playSound("hood.wav")
 -- Reset pull radius on script startup
@@ -1161,11 +1174,9 @@ local function getPCTooltipLists()
     for i = 1, mq.TLO.SpawnCount('pc')() do
         local pc = mq.TLO.NearestSpawn(i, 'pc')
         if pc and pc() and pc.ID() and not groupIDs[pc.ID()] then
-            local guild = pc.Guild() or ''
-            if guild == 'unknown' then guild = '' end
             zonePCs[#zonePCs + 1] = {
-                name = pc.Name() or 'unknown',
-                guild = guild ~= '' and guild or 'No Guild',
+                name = pc.CleanName() or pc.Name() or 'unknown',
+                guild = resolveGuild(pc) or 'No Guild',
             }
         end
     end

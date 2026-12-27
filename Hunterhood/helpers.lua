@@ -1,6 +1,176 @@
--- v1.14
+-- v1.16
 local mq = require 'mq'
 local BL = require("biggerlib")
+
+-- Guild names can arrive as "Unknown Guild" when the client hasn't synced the
+-- guild name yet. Remember every valid name we see for a character so later
+-- passes can fall back to it. Spawn TLOs don't expose GuildID in Lua, so the
+-- cache is keyed by server .. ':' .. CleanName.
+local GUILD_CACHE_FILE = string.format('%s/HunterHood-GuildCache.lua', mq.configDir)
+local GUILD_CACHE_SAVE_MS = 2000
+local GUILD_MISS_RETRY_MS = 1000
+local guildMissCache = {}
+local guildCacheDirty = false
+local lastGuildCacheSave = 0
+local serverName = ''
+
+local function readGuildCacheFile()
+    local file = io.open(GUILD_CACHE_FILE, 'r')
+    if not file then return nil end
+    file:close()
+    local ok, saved = pcall(mq.unpickle, GUILD_CACHE_FILE)
+    if ok and type(saved) == 'table' then return saved end
+    local okDofile, loaded = pcall(dofile, GUILD_CACHE_FILE)
+    if okDofile and type(loaded) == 'table' then return loaded end
+    return nil
+end
+
+local guildCache = readGuildCacheFile() or {}
+
+local function isUnknownGuild(guild)
+    if type(guild) ~= 'string' then return true end
+    local normalized = guild:lower():gsub('[^%a]', '')
+    return normalized == '' or normalized == 'unknown' or normalized == 'unknownguild'
+end
+
+-- Multiple EQ clients can run HunterHood against the same cache file. Before
+-- writing our snapshot, merge in any entries another client learned that we
+-- don't have. Our own values win on conflict since they reflect newer sightings.
+local function mergeDiskGuildCache()
+    local disk = readGuildCacheFile()
+    if not disk then return end
+    for key, guild in pairs(disk) do
+        if type(key) == 'string' and type(guild) == 'string'
+            and not isUnknownGuild(guild) and guildCache[key] == nil then
+            guildCache[key] = guild
+        end
+    end
+end
+
+local function saveGuildCache()
+    if not guildCacheDirty then return end
+    local now = mq.gettime()
+    if (now - lastGuildCacheSave) < GUILD_CACHE_SAVE_MS then return end
+    mergeDiskGuildCache()
+    lastGuildCacheSave = now
+    if pcall(mq.pickle, GUILD_CACHE_FILE, guildCache) then
+        guildCacheDirty = false
+    end
+end
+
+local function guildCacheKey(name)
+    if serverName == '' then
+        local ok, s = pcall(function() return mq.TLO.EverQuest.Server() end)
+        serverName = (ok and s) or ''
+    end
+    return serverName .. ':' .. tostring(name)
+end
+
+local function rememberGuild(name, guild)
+    if type(name) ~= 'string' or name == '' or isUnknownGuild(guild) then return end
+    local key = guildCacheKey(name)
+    guildMissCache[key] = nil
+    if guildCache[key] ~= guild then
+        guildCache[key] = guild
+        guildCacheDirty = true
+        saveGuildCache()
+    end
+end
+
+local function guildFromSpawn(spawn)
+    if not spawn or not spawn() then return nil end
+    local ok, guild = pcall(function() return spawn.Guild() end)
+    return ok and not isUnknownGuild(guild) and guild or nil
+end
+
+-- Resolve a spawn's guild name, trying fresh TLO lookups and the persisted
+-- per-character cache before giving up. Learns valid names on every pass.
+local function resolveGuild(spawn)
+    if not spawn or not spawn() then return nil end
+
+    local okName, name = pcall(function() return spawn.CleanName() or spawn.Name() end)
+    name = okName and name or nil
+    local okRawName, rawName = pcall(function() return spawn.Name() end)
+    rawName = okRawName and rawName or name
+
+    local guild = guildFromSpawn(spawn)
+    if guild then
+        rememberGuild(name or rawName, guild)
+        return guild
+    end
+
+    -- Avoid repeating the expensive TLO fallback searches every frame when
+    -- guild info still hasn't synced; retry once a second.
+    local cacheKey = name and guildCacheKey(name) or nil
+    if cacheKey then
+        local lastMiss = guildMissCache[cacheKey]
+        if lastMiss and (mq.gettime() - lastMiss) < GUILD_MISS_RETRY_MS then
+            local cached = guildCache[cacheKey]
+            return cached and not isUnknownGuild(cached) and cached or nil
+        end
+    end
+
+    local okID, id = pcall(function() return spawn.ID() end)
+    if okID and id then
+        local fresh = mq.TLO.Spawn(id)
+        guild = guildFromSpawn(fresh)
+        if guild then
+            rememberGuild(name or rawName, guild)
+            return guild
+        end
+    end
+
+    if rawName then
+        local byName = mq.TLO.Spawn('pc ' .. rawName)
+        guild = guildFromSpawn(byName)
+        if guild then
+            rememberGuild(name or rawName, guild)
+            return guild
+        end
+    end
+
+    local okDisplay, displayName = pcall(function() return spawn.DisplayName() end)
+    if okDisplay and displayName and displayName ~= rawName then
+        local byDisplay = mq.TLO.Spawn('pc ' .. displayName)
+        guild = guildFromSpawn(byDisplay)
+        if guild then
+            rememberGuild(name or rawName, guild)
+            return guild
+        end
+    end
+
+    if cacheKey then
+        local cached = guildCache[cacheKey]
+        if cached and not isUnknownGuild(cached) then
+            return cached
+        end
+    end
+
+    -- MQ's `guild` spawn search matches by guild ID internally, so it can
+    -- identify members of your own guild even when Guild() returns Unknown Guild.
+    local okMyGuild, myGuild = pcall(function() return mq.TLO.Me.Guild() end)
+    if okMyGuild and not isUnknownGuild(myGuild) and rawName then
+        local guildMate = mq.TLO.Spawn('pc =' .. rawName .. ' guild')
+        if guildMate and guildMate() then
+            rememberGuild(name or rawName, myGuild)
+            return myGuild
+        end
+    end
+
+    if cacheKey then
+        local missCount = 0
+        for key, time in pairs(guildMissCache) do
+            missCount = missCount + 1
+            if (mq.gettime() - time) > GUILD_MISS_RETRY_MS * 5 then
+                guildMissCache[key] = nil
+            end
+        end
+        if missCount > 128 then guildMissCache = {} end
+        guildMissCache[cacheKey] = mq.gettime()
+    end
+
+    return nil
+end
 
 local useInvis = true
 local function new(myAch)
@@ -963,8 +1133,8 @@ end
         maxRange = maxRange or 200 -- Default 200 range
 
         -- Get your guild name
-        local my_guild = mq.TLO.Me.Guild() or ""
-        local in_guild = my_guild ~= "" and my_guild ~= "unknown"
+        local my_guild = mq.TLO.Me.Guild()
+        local in_guild = not isUnknownGuild(my_guild)
 
         -- Get all PC spawns
         local spawn_filter = function(spawn)
@@ -976,30 +1146,15 @@ end
 
         for _, spawn_obj in ipairs(pc_spawns) do
             if spawn_obj and spawn_obj.Name and spawn_obj.Name() then
-                local name = spawn_obj.Name()
-                local guild = ""
-
-                -- Get guild information with fallbacks
-                local freshSpawn = mq.TLO.Spawn(spawn_obj.ID())
-                if freshSpawn() then
-                    guild = freshSpawn.Guild() or ""
-                    name = freshSpawn.Name() or name
-                end
-
-                if guild == "unknown" or guild == "" then
-                    local nameSpawn = mq.TLO.Spawn("pc " .. spawn_obj.Name())
-                    if nameSpawn() then
-                        guild = nameSpawn.Guild() or ""
-                    end
-                end
-
-                if guild == "unknown" then guild = "" end
+                local okName, cleanName = pcall(function() return spawn_obj.CleanName() or spawn_obj.Name() end)
+                local name = okName and cleanName or spawn_obj.Name()
+                local guild = resolveGuild(spawn_obj)
 
                 -- If not in your guild (or no guild), include it
                 if (in_guild and guild ~= my_guild) or not in_guild then
                     entries[#entries + 1] = {
                         name = name,
-                        guild = guild ~= "" and guild or "No Guild",
+                        guild = guild or "No Guild",
                     }
                 end
             end
@@ -1080,5 +1235,6 @@ return {
     end,
     getNonGuildInRange = function(maxRange)
         return new().getNonGuildInRange(maxRange)
-    end
+    end,
+    resolveGuild = resolveGuild
 }
