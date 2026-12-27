@@ -46,7 +46,7 @@ local lastNonGuildCount = 0 -- Track previous count to detect changes
 local panicTriggered = false -- Track if panic has been triggered this session
 local panicCoroutine = nil -- Coroutine for panic invisibility logic
 
-BL.info('HunterHood v2.47 loaded')
+BL.info('HunterHood v2.50 loaded')
 -- Play startup sound
 --helpers.playSound("hood.wav")
 -- Reset pull radius on script startup
@@ -1136,19 +1136,101 @@ local function PCList()
     ImGui.EndPopup()
 end
 
-local function InfoLine()
+-- Shared PC count readout for the Hunter header, Hood header, and compact Hood
+-- mode. The first number is every non-group PC in the zone; the parenthesized
+-- number is the non-guild PCs used by panic detection. Tooltip lists are cached
+-- briefly so hovering doesn't rescan spawns every frame.
+local pcTooltipCache = { time = 0, zone = {}, nonGuild = {} }
+local PC_TOOLTIP_CACHE_MS = 250
+
+local function getPCTooltipLists()
+    local now = mq.gettime()
+    if (now - pcTooltipCache.time) < PC_TOOLTIP_CACHE_MS then
+        return pcTooltipCache.zone, pcTooltipCache.nonGuild
+    end
+
+    local groupIDs = {}
+    for i = 1, mq.TLO.SpawnCount('group pc')() do
+        local groupSpawn = mq.TLO.NearestSpawn(i, 'group pc')
+        if groupSpawn and groupSpawn() and groupSpawn.ID() then
+            groupIDs[groupSpawn.ID()] = true
+        end
+    end
+
+    local zonePCs = {}
+    for i = 1, mq.TLO.SpawnCount('pc')() do
+        local pc = mq.TLO.NearestSpawn(i, 'pc')
+        if pc and pc() and pc.ID() and not groupIDs[pc.ID()] then
+            local guild = pc.Guild() or ''
+            if guild == 'unknown' then guild = '' end
+            zonePCs[#zonePCs + 1] = {
+                name = pc.Name() or 'unknown',
+                guild = guild ~= '' and guild or 'No Guild',
+            }
+        end
+    end
+
+    pcTooltipCache.time = now
+    pcTooltipCache.zone = zonePCs
+    pcTooltipCache.nonGuild = helpers.getNonGuildInRange(panicRange)
+    return pcTooltipCache.zone, pcTooltipCache.nonGuild
+end
+
+local function drawPCTooltip(entries, header)
+    ImGui.BeginTooltip()
+    ImGui.TextColored(0.973, 0.741, 0.129, 1, header)
+    ImGui.Separator()
+    if #entries == 0 then
+        ImGui.TextDisabled('None')
+    else
+        for _, entry in ipairs(entries) do
+            ImGui.TextColored(0.0, 0.95, 0.0, 1, entry.name)
+            ImGui.SameLine(0, 0)
+            ImGui.TextColored(0.45, 0.72, 0.95, 1, ' <' .. entry.guild .. '>')
+        end
+    end
+    ImGui.EndTooltip()
+end
+
+local function drawPCCountStatus()
     local pcs = mq.TLO.SpawnCount('pc')() - mq.TLO.SpawnCount('group pc')()
     local nonGuildCount = helpers.checkNonGuildInRange(panicRange)
+    local countText = tostring(pcs)
+    local nonGuildText = ' (' .. tostring(nonGuildCount) .. ')'
 
+    local r, g, b
     if pcs > 50 then
-        ImGui.TextColored(0.95, 0.05, 0.05, 1, tostring(pcs) .. " (" .. tostring(nonGuildCount) .. ")")
+        r, g, b = 0.95, 0.05, 0.05
     elseif pcs > 25 then
-        ImGui.TextColored(0.95, 0.95, 0.05, 1, tostring(pcs) .. " (" .. tostring(nonGuildCount) .. ")")
+        r, g, b = 0.95, 0.95, 0.05
     elseif pcs > 0 then
-        ImGui.TextColored(0.05, 0.95, 0.05, 1, tostring(pcs) .. " (" .. tostring(nonGuildCount) .. ")")
-    else
-        ImGui.TextDisabled(tostring(pcs) .. " (" .. tostring(nonGuildCount) .. ")")
+        r, g, b = 0.05, 0.95, 0.05
     end
+
+    if r then
+        ImGui.TextColored(r, g, b, 1, countText)
+    else
+        ImGui.TextDisabled(countText)
+    end
+    if ImGui.IsItemHovered() then
+        local zonePCs = getPCTooltipLists()
+        drawPCTooltip(zonePCs, 'Non-group PCs in zone')
+    end
+
+    ImGui.SameLine(0, 0)
+    if r then
+        ImGui.TextColored(r, g, b, 1, nonGuildText)
+    else
+        ImGui.TextDisabled(nonGuildText)
+    end
+    if ImGui.IsItemHovered() then
+        local _, nonGuildPCs = getPCTooltipLists()
+        drawPCTooltip(nonGuildPCs, 'Non-guild PCs in range')
+    end
+end
+
+local function InfoLine()
+    drawPCCountStatus()
 
     ImGui.SameLine()
     ImGui.TextDisabled('|')
@@ -2458,18 +2540,7 @@ end
 -- H button in normal mode, and at the top of the window in compact mode. The
 -- clickable /who icon is intentionally omitted.
 local function drawHoodStatusCompact()
-    local pcs = mq.TLO.SpawnCount('pc')() - mq.TLO.SpawnCount('group pc')()
-    local nonGuildCount = helpers.checkNonGuildInRange(panicRange)
-    local countText = tostring(pcs) .. " (" .. tostring(nonGuildCount) .. ")"
-    if pcs > 50 then
-        ImGui.TextColored(0.95, 0.05, 0.05, 1, countText)
-    elseif pcs > 25 then
-        ImGui.TextColored(0.95, 0.95, 0.05, 1, countText)
-    elseif pcs > 0 then
-        ImGui.TextColored(0.05, 0.95, 0.05, 1, countText)
-    else
-        ImGui.TextColored(0.6, 0.6, 0.6, 1, countText)
-    end
+    drawPCCountStatus()
 
     ImGui.SameLine(0, 4)
     ImGui.TextDisabled('|')
@@ -2500,7 +2571,7 @@ local function drawHoodStatusCompact()
             ImGui.SameLine(0, 5)
             if dist > 500 then
                 ImGui.TextColored(1.0, 0.2, 0.2, 1, ('%.0f'):format(dist))
-            elseif dist > 150 then
+            elseif dist > 200 then
                 ImGui.TextColored(0.95, 0.5, 0.0, 1, ('%.0f'):format(dist))
             else
                 ImGui.TextColored(0.0, 0.95, 0.0, 1, ('%.0f'):format(dist))

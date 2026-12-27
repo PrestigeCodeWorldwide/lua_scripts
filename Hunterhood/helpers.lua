@@ -1,4 +1,4 @@
--- v1.133
+-- v1.14
 local mq = require 'mq'
 local BL = require("biggerlib")
 
@@ -957,8 +957,9 @@ end
         return membersNeedingInvis > 0
     end
 
-    -- Function to check for non-guild members within range (for panic detection)
-    function helpers.checkNonGuildInRange(maxRange)
+    -- List non-guild players within range as {name, guild} entries. Used by
+    -- both panic detection and the PC count tooltip so they always agree.
+    function helpers.getNonGuildInRange(maxRange)
         maxRange = maxRange or 200 -- Default 200 range
 
         -- Get your guild name
@@ -971,16 +972,18 @@ end
         end
 
         local pc_spawns = mq.getFilteredSpawns(spawn_filter)
-        local nonGuildCount = 0
+        local entries = {}
 
         for _, spawn_obj in ipairs(pc_spawns) do
             if spawn_obj and spawn_obj.Name and spawn_obj.Name() then
+                local name = spawn_obj.Name()
                 local guild = ""
 
                 -- Get guild information with fallbacks
                 local freshSpawn = mq.TLO.Spawn(spawn_obj.ID())
                 if freshSpawn() then
                     guild = freshSpawn.Guild() or ""
+                    name = freshSpawn.Name() or name
                 end
 
                 if guild == "unknown" or guild == "" then
@@ -992,19 +995,22 @@ end
 
                 if guild == "unknown" then guild = "" end
 
-                -- If not in your guild (or no guild), count it
-                if in_guild then
-                    if guild ~= my_guild then
-                        nonGuildCount = nonGuildCount + 1
-                    end
-                else
-                    -- If not in a guild, all players count as non-guild
-                    nonGuildCount = nonGuildCount + 1
+                -- If not in your guild (or no guild), include it
+                if (in_guild and guild ~= my_guild) or not in_guild then
+                    entries[#entries + 1] = {
+                        name = name,
+                        guild = guild ~= "" and guild or "No Guild",
+                    }
                 end
             end
         end
 
-        return nonGuildCount
+        return entries
+    end
+
+    -- Function to check for non-guild members within range (for panic detection)
+    function helpers.checkNonGuildInRange(maxRange)
+        return #helpers.getNonGuildInRange(maxRange)
     end
 
     -- Check if all group members are in the same zone
@@ -1071,5 +1077,8 @@ return {
     end,
     checkNonGuildInRange = function(maxRange)
         return new().checkNonGuildInRange(maxRange)
+    end,
+    getNonGuildInRange = function(maxRange)
+        return new().getNonGuildInRange(maxRange)
     end
 }
